@@ -28,7 +28,33 @@ from settings_manager import (
     export_kimai_projects_to_file
 )
 
-APP_VERSION = "1.3.2"
+APP_VERSION = "1.4.0"
+
+WEEKDAY_SHORT_IT = ["Lun", "Mar", "Mer", "Gio", "Ven", "Sab", "Dom"]
+WEEKDAY_FULL_IT = ["Lunedì", "Martedì", "Mercoledì", "Giovedì", "Venerdì", "Sabato", "Domenica"]
+MONTH_NAMES_IT = [
+    "", "Gennaio", "Febbraio", "Marzo", "Aprile", "Maggio", "Giugno",
+    "Luglio", "Agosto", "Settembre", "Ottobre", "Novembre", "Dicembre"
+]
+
+
+def get_period_dates(mode: str, ref_date: date) -> List[date]:
+    if mode == "week":
+        monday = ref_date - timedelta(days=ref_date.weekday())
+        return [monday + timedelta(days=i) for i in range(7)]
+    if mode == "month":
+        days_in_month = calendar.monthrange(ref_date.year, ref_date.month)[1]
+        return [date(ref_date.year, ref_date.month, d) for d in range(1, days_in_month + 1)]
+    return [ref_date]
+
+
+def format_period_label(mode: str, ref_date: date) -> str:
+    if mode == "week":
+        days = get_period_dates("week", ref_date)
+        return f"{days[0].strftime('%d/%m')} - {days[-1].strftime('%d/%m/%Y')}"
+    if mode == "month":
+        return f"{MONTH_NAMES_IT[ref_date.month]} {ref_date.year}"
+    return ref_date.strftime("%Y-%m-%d")
 
 
 def get_resource_path(relative_path: str) -> str:
@@ -443,14 +469,15 @@ class SettingsDialog(ctk.CTkToplevel):
 class TimesheetBlockDialog(ctk.CTkToplevel):
     def __init__(
         self,
-        parent: "ModernAwToKimaiApp",
+        parent,
         target_date: date,
         on_save,
         block: Optional[TimesheetBlock] = None,
-        existing_blocks: Optional[List[TimesheetBlock]] = None
+        existing_blocks: Optional[List[TimesheetBlock]] = None,
+        app: Optional["ModernAwToKimaiApp"] = None
     ):
         super().__init__(parent)
-        self.parent_app = parent
+        self.parent_app = app or parent
         self.target_date = target_date
         self.on_save = on_save
         self.block = block
@@ -843,6 +870,407 @@ class TimesheetBlockDialog(ctk.CTkToplevel):
         self.destroy()
 
 
+class DayDetailDialog(ctk.CTkToplevel):
+    def __init__(
+        self,
+        parent_app: "ModernAwToKimaiApp",
+        target_date: date,
+        matched_blocks: List[TimesheetBlock],
+        unmatched_blocks: List[TimesheetBlock],
+        on_change
+    ):
+        super().__init__(parent_app)
+        self.parent_app = parent_app
+        self.target_date = target_date
+        self.matched_blocks = matched_blocks
+        self.unmatched_blocks = unmatched_blocks
+        self.on_change = on_change
+
+        day_label = f"{WEEKDAY_FULL_IT[target_date.weekday()]} {target_date.strftime('%d/%m/%Y')}"
+        self.title(f"Dettaglio giorno — {day_label}")
+        self.geometry("1080x680")
+        self.minsize(920, 520)
+        self.transient(parent_app)
+        self.grab_set()
+
+        self._build_ui(day_label)
+        self._render_day()
+
+        self.update_idletasks()
+        px = parent_app.winfo_rootx() + (parent_app.winfo_width() - self.winfo_width()) // 2
+        py = parent_app.winfo_rooty() + (parent_app.winfo_height() - self.winfo_height()) // 2
+        self.geometry(f"+{max(0, px)}+{max(0, py)}")
+
+    def _build_ui(self, day_label: str):
+        header = ctk.CTkFrame(self, corner_radius=0, height=54)
+        header.pack(fill="x", side="top")
+
+        ctk.CTkLabel(
+            header,
+            text=f"📅 Dettaglio: {day_label}",
+            font=ctk.CTkFont(size=16, weight="bold")
+        ).pack(side="left", padx=20, pady=12)
+
+        stats_frame = ctk.CTkFrame(self, fg_color="transparent")
+        stats_frame.pack(fill="x", padx=18, pady=(10, 6))
+
+        c1 = ctk.CTkFrame(stats_frame, corner_radius=10, height=62)
+        c1.pack(side="left", fill="both", expand=True, padx=(0, 8))
+        ctk.CTkLabel(c1, text="TEMPO DA INVIARE", font=ctk.CTkFont(size=10, weight="bold"), text_color=("gray40", "gray60")).pack(anchor="w", padx=14, pady=(6, 0))
+        self.lbl_kimai_time = ctk.CTkLabel(c1, text="0h 00m", font=ctk.CTkFont(size=19, weight="bold"), text_color=("#2ecc71", "#2ecc71"))
+        self.lbl_kimai_time.pack(anchor="w", padx=14, pady=(0, 6))
+
+        c2 = ctk.CTkFrame(stats_frame, corner_radius=10, height=62)
+        c2.pack(side="left", fill="both", expand=True, padx=(0, 8))
+        ctk.CTkLabel(c2, text="BLOCCHI CONSOLIDATI", font=ctk.CTkFont(size=10, weight="bold"), text_color=("gray40", "gray60")).pack(anchor="w", padx=14, pady=(6, 0))
+        self.lbl_blocks_count = ctk.CTkLabel(c2, text="0 blocchi", font=ctk.CTkFont(size=19, weight="bold"), text_color=("#3498db", "#3498db"))
+        self.lbl_blocks_count.pack(anchor="w", padx=14, pady=(0, 6))
+
+        c3 = ctk.CTkFrame(stats_frame, corner_radius=10, height=62)
+        c3.pack(side="left", fill="both", expand=True)
+        ctk.CTkLabel(c3, text="NON RICONOSCIUTO", font=ctk.CTkFont(size=10, weight="bold"), text_color=("gray40", "gray60")).pack(anchor="w", padx=14, pady=(6, 0))
+        self.lbl_unmatched_time = ctk.CTkLabel(c3, text="0m", font=ctk.CTkFont(size=19, weight="bold"), text_color=("#e67e22", "#e67e22"))
+        self.lbl_unmatched_time.pack(anchor="w", padx=14, pady=(0, 6))
+
+        self.tabview = ctk.CTkTabview(self, corner_radius=10)
+        self.tabview.pack(fill="both", expand=True, padx=18, pady=(4, 8))
+
+        self.tab_kimai = self.tabview.add(" 🕒 Intervalli pronti per Kimai ")
+        self.tab_unmatched = self.tabview.add(" ❓ Attività non riconosciute ")
+
+        toolbar = ctk.CTkFrame(self.tab_kimai, height=34, fg_color="transparent")
+        toolbar.pack(fill="x", padx=8, pady=(2, 6))
+
+        ctk.CTkButton(
+            toolbar,
+            text="+ Nuovo intervallo",
+            width=140,
+            height=28,
+            fg_color="#107c41",
+            hover_color="#0e6b38",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._open_new_block_dialog
+        ).pack(side="left", padx=(2, 12))
+
+        ctk.CTkLabel(
+            toolbar,
+            text="Usa ✎ per modificare o 🗑 per eliminare un intervallo.",
+            font=ctk.CTkFont(size=11, slant="italic"),
+            text_color=("gray45", "gray60")
+        ).pack(side="left", padx=4)
+
+        hdr = ctk.CTkFrame(self.tab_kimai, height=28, fg_color="transparent")
+        hdr.pack(fill="x", padx=10, pady=(2, 6))
+        ctk.CTkLabel(hdr, text="AZIONI", width=80, anchor="w", font=ctk.CTkFont(size=11, weight="bold"), text_color=("gray40", "gray60")).pack(side="left")
+        ctk.CTkLabel(hdr, text="ORARIO", width=125, anchor="w", font=ctk.CTkFont(size=11, weight="bold"), text_color=("gray40", "gray60")).pack(side="left")
+        ctk.CTkLabel(hdr, text="DURATA", width=85, anchor="w", font=ctk.CTkFont(size=11, weight="bold"), text_color=("gray40", "gray60")).pack(side="left")
+        ctk.CTkLabel(hdr, text="CLIENTE", width=155, anchor="w", font=ctk.CTkFont(size=11, weight="bold"), text_color=("gray40", "gray60")).pack(side="left")
+        ctk.CTkLabel(hdr, text="PROGETTO", width=190, anchor="w", font=ctk.CTkFont(size=11, weight="bold"), text_color=("gray40", "gray60")).pack(side="left")
+        ctk.CTkLabel(hdr, text="ATTIVITÀ", width=100, anchor="w", font=ctk.CTkFont(size=11, weight="bold"), text_color=("gray40", "gray60")).pack(side="left")
+        ctk.CTkLabel(hdr, text="FINESTRE CAMPIONATE", anchor="w", font=ctk.CTkFont(size=11, weight="bold"), text_color=("gray40", "gray60")).pack(side="left", fill="x", expand=True)
+
+        self.scroll_matched = ctk.CTkScrollableFrame(self.tab_kimai, corner_radius=8)
+        self.scroll_matched.pack(fill="both", expand=True, padx=5, pady=(0, 5))
+
+        hdr_u = ctk.CTkFrame(self.tab_unmatched, height=28, fg_color="transparent")
+        hdr_u.pack(fill="x", padx=10, pady=(2, 6))
+        ctk.CTkLabel(hdr_u, text="ORARIO", width=125, anchor="w", font=ctk.CTkFont(size=11, weight="bold"), text_color=("gray40", "gray60")).pack(side="left")
+        ctk.CTkLabel(hdr_u, text="DURATA", width=85, anchor="w", font=ctk.CTkFont(size=11, weight="bold"), text_color=("gray40", "gray60")).pack(side="left")
+        ctk.CTkLabel(hdr_u, text="APPLICAZIONI", width=220, anchor="w", font=ctk.CTkFont(size=11, weight="bold"), text_color=("gray40", "gray60")).pack(side="left")
+        ctk.CTkLabel(hdr_u, text="TITOLI FINESTRE", anchor="w", font=ctk.CTkFont(size=11, weight="bold"), text_color=("gray40", "gray60")).pack(side="left", fill="x", expand=True)
+
+        self.scroll_unmatched = ctk.CTkScrollableFrame(self.tab_unmatched, corner_radius=8)
+        self.scroll_unmatched.pack(fill="both", expand=True, padx=5, pady=(0, 5))
+
+        bottom = ctk.CTkFrame(self, corner_radius=0, height=54)
+        bottom.pack(fill="x", side="bottom")
+
+        ctk.CTkLabel(
+            bottom,
+            text="Le modifiche vengono salvate subito nel riepilogo del periodo per l'invio batch.",
+            font=ctk.CTkFont(size=11, slant="italic"),
+            text_color=("gray40", "gray65")
+        ).pack(side="left", padx=20)
+
+        ctk.CTkButton(
+            bottom,
+            text="Chiudi",
+            width=110,
+            height=34,
+            fg_color=("#1f6aa5", "#1f6aa5"),
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self.destroy
+        ).pack(side="right", padx=20, pady=10)
+
+    def _render_day(self):
+        for w in self.scroll_matched.winfo_children():
+            w.destroy()
+        for w in self.scroll_unmatched.winfo_children():
+            w.destroy()
+
+        total_kimai_secs = 0.0
+        total_unmatched_secs = 0.0
+
+        if not self.matched_blocks:
+            ctk.CTkLabel(
+                self.scroll_matched,
+                text="Nessun intervallo registrato per questa data. Usa \"+ Nuovo intervallo\" per aggiungerne uno.",
+                font=ctk.CTkFont(size=13, slant="italic"),
+                text_color=("gray50", "gray60")
+            ).pack(pady=40)
+        else:
+            for idx, b in enumerate(self.matched_blocks):
+                total_kimai_secs += b.total_span_seconds
+                proj_info = self.parent_app.projects_cache.get(b.project_id, {})
+                proj_name = proj_info.get("name") or b.rule_name
+                cust_name = proj_info.get("customer", "-")
+                act_name = self.parent_app.activities_cache.get(b.activity_id, f"Attività #{b.activity_id}")
+
+                time_span = f"{b.start.strftime('%H:%M')} - {b.end.strftime('%H:%M')}"
+                dur_str = format_duration(b.total_span_seconds)
+                if b.is_manual:
+                    prefix = "[Manuale]"
+                    raw_details = b.custom_description or ""
+                elif b.is_modified:
+                    prefix = f"[Modificato | Attivo: {format_duration(b.active_duration)}]"
+                    if b.custom_description is not None:
+                        raw_details = b.custom_description
+                    else:
+                        raw_details = " | ".join(b.sample_titles[:3]) if b.sample_titles else ", ".join(list(b.apps)[:2])
+                else:
+                    prefix = f"[Attivo: {format_duration(b.active_duration)}]"
+                    raw_details = " | ".join(b.sample_titles[:3]) if b.sample_titles else ", ".join(list(b.apps)[:2])
+                details = f"{prefix} {raw_details}".strip()
+
+                badge_fg = ("#ede9fe", "#4c1d95") if b.is_manual else (("#fef3c7", "#78350f") if b.is_modified else ("#dbeafe", "#1e3a8a"))
+                badge_text = ("#5b21b6", "#ddd6fe") if b.is_manual else (("#92400e", "#fde68a") if b.is_modified else ("#1e40af", "#93c5fd"))
+
+                row = ctk.CTkFrame(self.scroll_matched, corner_radius=8, fg_color=("gray92", "#23272d"), height=46)
+                row.pack(fill="x", pady=3, padx=2)
+
+                ctk.CTkButton(
+                    row,
+                    text="✎",
+                    width=32,
+                    height=28,
+                    fg_color=("gray80", "#323842"),
+                    hover_color=("gray70", "#4b5563"),
+                    text_color=("gray10", "gray90"),
+                    command=lambda i=idx: self._open_edit_block_dialog(i)
+                ).pack(side="left", padx=(8, 4), pady=6)
+
+                ctk.CTkButton(
+                    row,
+                    text="🗑",
+                    width=32,
+                    height=28,
+                    fg_color=("#fee2e2", "#450a0a"),
+                    hover_color=("#fecaca", "#7f1d1d"),
+                    text_color=("#dc2626", "#fca5a5"),
+                    command=lambda i=idx: self._delete_block(i)
+                ).pack(side="left", padx=(0, 10), pady=6)
+
+                ctk.CTkLabel(
+                    row,
+                    text=time_span,
+                    width=115,
+                    font=ctk.CTkFont(size=12, weight="bold"),
+                    fg_color=badge_fg,
+                    text_color=badge_text,
+                    corner_radius=6
+                ).pack(side="left", padx=(0, 10), pady=6)
+
+                ctk.CTkLabel(
+                    row,
+                    text=dur_str,
+                    width=75,
+                    anchor="w",
+                    font=ctk.CTkFont(size=12, weight="bold"),
+                    text_color=("#16a34a", "#4ade80")
+                ).pack(side="left", padx=(0, 10))
+
+                ctk.CTkLabel(
+                    row,
+                    text=cust_name,
+                    width=145,
+                    anchor="w",
+                    font=ctk.CTkFont(size=12, weight="bold")
+                ).pack(side="left", padx=(0, 10))
+
+                ctk.CTkLabel(
+                    row,
+                    text=proj_name,
+                    width=180,
+                    anchor="w",
+                    font=ctk.CTkFont(size=12)
+                ).pack(side="left", padx=(0, 10))
+
+                ctk.CTkLabel(
+                    row,
+                    text=act_name,
+                    width=90,
+                    font=ctk.CTkFont(size=11, weight="bold"),
+                    fg_color=("gray82", "#323842"),
+                    text_color=("gray20", "gray85"),
+                    corner_radius=6
+                ).pack(side="left", padx=(0, 12), pady=6)
+
+                ctk.CTkLabel(
+                    row,
+                    text=details,
+                    width=0,
+                    anchor="w",
+                    font=ctk.CTkFont(size=11),
+                    text_color=("gray40", "gray55")
+                ).pack(side="left", fill="x", expand=True, padx=(0, 10))
+
+        if not self.unmatched_blocks:
+            ctk.CTkLabel(
+                self.scroll_unmatched,
+                text="Tutte le attività di questa data sono state riconosciute!",
+                font=ctk.CTkFont(size=13, slant="italic"),
+                text_color=("#16a34a", "#4ade80")
+            ).pack(pady=40)
+        else:
+            for b in self.unmatched_blocks:
+                total_unmatched_secs += b.total_span_seconds
+                time_span = f"{b.start.strftime('%H:%M')} - {b.end.strftime('%H:%M')}"
+                dur_str = format_duration(b.total_span_seconds)
+                apps_str = ", ".join(list(b.apps)[:3])
+                raw_titles = " | ".join(b.sample_titles[:3])
+                titles_str = f"[Attivo: {format_duration(b.active_duration)}] {raw_titles}" if raw_titles else f"[Attivo: {format_duration(b.active_duration)}]"
+
+                row = ctk.CTkFrame(self.scroll_unmatched, corner_radius=8, fg_color=("gray92", "#23272d"), height=46)
+                row.pack(fill="x", pady=3, padx=2)
+
+                ctk.CTkLabel(
+                    row,
+                    text=time_span,
+                    width=115,
+                    font=ctk.CTkFont(size=12, weight="bold"),
+                    fg_color=("gray80", "#3a3f4a"),
+                    corner_radius=6
+                ).pack(side="left", padx=(8, 10), pady=6)
+
+                ctk.CTkLabel(
+                    row,
+                    text=dur_str,
+                    width=75,
+                    anchor="w",
+                    font=ctk.CTkFont(size=12, weight="bold"),
+                    text_color=("#ea580c", "#fb923c")
+                ).pack(side="left", padx=(0, 10))
+
+                ctk.CTkLabel(
+                    row,
+                    text=apps_str,
+                    width=210,
+                    anchor="w",
+                    font=ctk.CTkFont(size=12, weight="bold")
+                ).pack(side="left", padx=(0, 10))
+
+                ctk.CTkLabel(
+                    row,
+                    text=titles_str,
+                    width=0,
+                    anchor="w",
+                    font=ctk.CTkFont(size=11),
+                    text_color=("gray40", "gray55")
+                ).pack(side="left", fill="x", expand=True, padx=(0, 10))
+
+        self.lbl_kimai_time.configure(text=format_duration(total_kimai_secs))
+        self.lbl_blocks_count.configure(text=f"{len(self.matched_blocks)} blocchi")
+        self.lbl_unmatched_time.configure(text=format_duration(total_unmatched_secs))
+
+    def _open_new_block_dialog(self):
+        def on_save(dt_start: datetime, dt_end: datetime, project_id: int, activity_id: int, rule_name: str, description: str):
+            duration = (dt_end - dt_start).total_seconds()
+            new_block = TimesheetBlock(
+                project_id=project_id,
+                activity_id=activity_id,
+                rule_name=rule_name,
+                start=dt_start,
+                end=dt_end,
+                active_duration=duration,
+                apps=set(),
+                sample_titles=[],
+                is_unmatched=False,
+                is_manual=True,
+                is_modified=False,
+                custom_description=description
+            )
+            self.matched_blocks.append(new_block)
+            self.matched_blocks.sort(key=lambda b: (b.start, b.end))
+            self._render_day()
+            self.on_change(self.target_date, self.matched_blocks)
+
+        dlg = TimesheetBlockDialog(
+            self,
+            self.target_date,
+            on_save=on_save,
+            block=None,
+            existing_blocks=self.matched_blocks,
+            app=self.parent_app
+        )
+        self.wait_window(dlg)
+        if self.winfo_exists():
+            self.grab_set()
+            self.focus_force()
+
+    def _open_edit_block_dialog(self, idx: int):
+        if idx < 0 or idx >= len(self.matched_blocks):
+            return
+        target_block = self.matched_blocks[idx]
+
+        def on_save(dt_start: datetime, dt_end: datetime, project_id: int, activity_id: int, rule_name: str, description: str):
+            target_block.start = dt_start
+            target_block.end = dt_end
+            target_block.project_id = project_id
+            target_block.activity_id = activity_id
+            target_block.rule_name = rule_name
+            target_block.custom_description = description
+            if target_block.is_manual:
+                target_block.active_duration = target_block.total_span_seconds
+            else:
+                target_block.is_modified = True
+            self.matched_blocks.sort(key=lambda b: (b.start, b.end))
+            self._render_day()
+            self.on_change(self.target_date, self.matched_blocks)
+
+        dlg = TimesheetBlockDialog(
+            self,
+            self.target_date,
+            on_save=on_save,
+            block=target_block,
+            existing_blocks=self.matched_blocks,
+            app=self.parent_app
+        )
+        self.wait_window(dlg)
+        if self.winfo_exists():
+            self.grab_set()
+            self.focus_force()
+
+    def _delete_block(self, idx: int):
+        if idx < 0 or idx >= len(self.matched_blocks):
+            return
+        b = self.matched_blocks[idx]
+        proj_info = self.parent_app.projects_cache.get(b.project_id, {})
+        proj_name = proj_info.get("name") or b.rule_name
+        confirm = messagebox.askyesno(
+            "Elimina intervallo",
+            f"Rimuovere questo intervallo dalla lista da inviare a Kimai?\n\n"
+            f"• Orario: {b.start.strftime('%H:%M')} - {b.end.strftime('%H:%M')}\n"
+            f"• Progetto: {proj_name}",
+            icon="question",
+            parent=self
+        )
+        if not confirm:
+            return
+        self.matched_blocks.pop(idx)
+        self._render_day()
+        self.on_change(self.target_date, self.matched_blocks)
+
+
 class ModernAwToKimaiApp(ctk.CTk):
     def __init__(self):
         super().__init__()
@@ -887,14 +1315,20 @@ class ModernAwToKimaiApp(ctk.CTk):
         self._init_kimai_client()
 
         # Stato
+        self.view_mode = "day"  # "day" | "week" | "month"
         self.current_date = date.today()
         self.matched_blocks: List[TimesheetBlock] = []
         self.unmatched_blocks: List[TimesheetBlock] = []
+        self.period_days_data: Dict[date, Dict[str, Any]] = {}
+        self.day_check_vars: Dict[date, tk.BooleanVar] = {}
+        self.var_show_empty_days = tk.BooleanVar(value=False)
         self.is_loading = False
         self.has_manual_changes = False
+        self._load_request_id = 0
         self.msg_queue = queue.Queue()
 
         self._build_ui()
+        self._update_navigation_ui()
         self._check_queue()
         self.after(100, self._initial_load)
 
@@ -920,17 +1354,22 @@ class ModernAwToKimaiApp(ctk.CTk):
                 elif msg_type == "aw_online":
                     self._show_aw_warning_banner(False)
                 elif msg_type == "initial_loaded":
-                    self.load_day_data()
+                    self.load_current_period()
                 elif msg_type == "blocks":
-                    matched, unmatched = data
-                    self._render_blocks(matched, unmatched)
+                    req_id, matched, unmatched = data
+                    if req_id == self._load_request_id:
+                        self._render_blocks(matched, unmatched)
+                elif msg_type == "period_data":
+                    req_id, period_days_data = data
+                    if req_id == self._load_request_id:
+                        self._render_period_grid(period_days_data, reset_manual=True)
                 elif msg_type == "finish_loading":
                     self._finish_loading()
                 elif msg_type == "error":
                     self._show_error(data)
                 elif msg_type == "sync_complete":
-                    inserted, skipped = data
-                    self._on_sync_complete(inserted, skipped)
+                    inserted, skipped, errors = data
+                    self._on_sync_complete(inserted, skipped, errors)
         except Exception as e:
             print(f"Queue error: {e}")
         finally:
@@ -986,10 +1425,9 @@ class ModernAwToKimaiApp(ctk.CTk):
         # ---------------------------------------------------------------------
         # 1. TOP HEADER BAR
         # ---------------------------------------------------------------------
-        self.header_frame = ctk.CTkFrame(self, corner_radius=0, height=65)
+        self.header_frame = ctk.CTkFrame(self, corner_radius=0, height=58)
         self.header_frame.pack(fill="x", side="top")
 
-        # Logo brand con icona Trinacria
         self.logo_ctk = None
         png_file = get_resource_path(os.path.join("assets", "icon.png"))
         if os.path.exists(png_file):
@@ -1006,77 +1444,19 @@ class ModernAwToKimaiApp(ctk.CTk):
             compound="left",
             font=ctk.CTkFont(size=18, weight="bold")
         )
-        lbl_brand.pack(side="left", padx=(15, 20))
+        lbl_brand.pack(side="left", padx=(15, 20), pady=10)
 
-        # Navigazione Data
-        btn_prev = ctk.CTkButton(
+        self.mode_switch = ctk.CTkSegmentedButton(
             self.header_frame,
-            text="◀ Ieri",
-            width=65,
-            height=32,
-            fg_color=("gray85", "gray25"),
-            text_color=("gray10", "gray90"),
-            hover_color=("gray75", "gray35"),
-            command=self._on_prev_day
-        )
-        btn_prev.pack(side="left", padx=2)
-
-        self.var_date = tk.StringVar(value=self.current_date.strftime("%Y-%m-%d"))
-        self.entry_date = ctk.CTkEntry(
-            self.header_frame,
-            textvariable=self.var_date,
-            width=115,
+            values=["Giorno", "Settimana", "Mese"],
+            width=240,
             height=32,
             font=ctk.CTkFont(size=12, weight="bold"),
-            justify="center"
+            command=self._on_mode_change
         )
-        self.entry_date.pack(side="left", padx=4)
-        self.entry_date.bind("<Return>", lambda e: self._on_date_entered())
+        self.mode_switch.set("Giorno")
+        self.mode_switch.pack(side="left", padx=(0, 14), pady=10)
 
-        btn_next = ctk.CTkButton(
-            self.header_frame,
-            text="Domani ▶",
-            width=75,
-            height=32,
-            fg_color=("gray85", "gray25"),
-            text_color=("gray10", "gray90"),
-            hover_color=("gray75", "gray35"),
-            command=self._on_next_day
-        )
-        btn_next.pack(side="left", padx=2)
-
-        btn_cal = ctk.CTkButton(
-            self.header_frame,
-            text="📅",
-            width=36,
-            height=32,
-            fg_color=("gray85", "gray25"),
-            text_color=("gray10", "gray90"),
-            hover_color=("gray75", "gray35"),
-            command=self._open_calendar
-        )
-        btn_cal.pack(side="left", padx=2)
-
-        btn_today = ctk.CTkButton(
-            self.header_frame,
-            text="Oggi",
-            width=55,
-            height=32,
-            command=self._on_today
-        )
-        btn_today.pack(side="left", padx=(4, 12))
-
-        self.btn_refresh = ctk.CTkButton(
-            self.header_frame,
-            text="🔄 Ricarica",
-            width=85,
-            height=32,
-            fg_color=("#1f6aa5", "#1f6aa5"),
-            command=self._on_refresh_clicked
-        )
-        self.btn_refresh.pack(side="left", padx=2)
-
-        # Pulsante Impostazioni
         self.btn_settings = ctk.CTkButton(
             self.header_frame,
             text="⚙️ Impostazioni",
@@ -1087,9 +1467,8 @@ class ModernAwToKimaiApp(ctk.CTk):
             hover_color=("gray75", "gray35"),
             command=self._open_settings
         )
-        self.btn_settings.pack(side="left", padx=10)
+        self.btn_settings.pack(side="left", padx=4, pady=10)
 
-        # Selettore Dark / Light Mode (A destra)
         self.theme_switch = ctk.CTkSegmentedButton(
             self.header_frame,
             values=["🌙 Dark", "☀️ Light"],
@@ -1099,9 +1478,8 @@ class ModernAwToKimaiApp(ctk.CTk):
         )
         current_theme_label = "🌙 Dark" if self.settings.get("theme") == "dark" else "☀️ Light"
         self.theme_switch.set(current_theme_label)
-        self.theme_switch.pack(side="right", padx=(10, 20))
+        self.theme_switch.pack(side="right", padx=(10, 20), pady=10)
 
-        # Status badge connessione
         self.lbl_server_status = ctk.CTkLabel(
             self.header_frame,
             text="Verifica stato...",
@@ -1109,6 +1487,92 @@ class ModernAwToKimaiApp(ctk.CTk):
             text_color=("gray50", "gray60")
         )
         self.lbl_server_status.pack(side="right", padx=10)
+
+        # ---------------------------------------------------------------------
+        # 1B. BARRA NAVIGAZIONE PERIODO
+        # ---------------------------------------------------------------------
+        self.nav_frame = ctk.CTkFrame(self, corner_radius=0, height=44, fg_color=("gray90", "#1b1e23"))
+        self.nav_frame.pack(fill="x", side="top")
+
+        self.btn_prev = ctk.CTkButton(
+            self.nav_frame,
+            text="◀ Ieri",
+            width=85,
+            height=30,
+            fg_color=("gray82", "gray25"),
+            text_color=("gray10", "gray90"),
+            hover_color=("gray75", "gray35"),
+            command=self._on_prev_period
+        )
+        self.btn_prev.pack(side="left", padx=(18, 4), pady=7)
+
+        self.period_selector_holder = ctk.CTkFrame(self.nav_frame, fg_color="transparent")
+        self.period_selector_holder.pack(side="left", padx=2)
+
+        self.var_date = tk.StringVar(value=self.current_date.strftime("%Y-%m-%d"))
+        self.entry_date = ctk.CTkEntry(
+            self.period_selector_holder,
+            textvariable=self.var_date,
+            width=120,
+            height=30,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            justify="center"
+        )
+        self.entry_date.pack(side="left")
+        self.entry_date.bind("<Return>", lambda e: self._on_date_entered())
+
+        self.lbl_period_range = ctk.CTkLabel(
+            self.period_selector_holder,
+            text="",
+            width=185,
+            height=30,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            fg_color=("gray85", "#2a2d32"),
+            corner_radius=6
+        )
+
+        self.btn_next = ctk.CTkButton(
+            self.nav_frame,
+            text="Domani ▶",
+            width=90,
+            height=30,
+            fg_color=("gray82", "gray25"),
+            text_color=("gray10", "gray90"),
+            hover_color=("gray75", "gray35"),
+            command=self._on_next_period
+        )
+        self.btn_next.pack(side="left", padx=4, pady=7)
+
+        self.btn_cal = ctk.CTkButton(
+            self.nav_frame,
+            text="📅",
+            width=36,
+            height=30,
+            fg_color=("gray82", "gray25"),
+            text_color=("gray10", "gray90"),
+            hover_color=("gray75", "gray35"),
+            command=self._open_calendar
+        )
+        self.btn_cal.pack(side="left", padx=2, pady=7)
+
+        self.btn_today = ctk.CTkButton(
+            self.nav_frame,
+            text="Oggi",
+            width=95,
+            height=30,
+            command=self._on_today
+        )
+        self.btn_today.pack(side="left", padx=(4, 12), pady=7)
+
+        self.btn_refresh = ctk.CTkButton(
+            self.nav_frame,
+            text="🔄 Ricarica",
+            width=90,
+            height=30,
+            fg_color=("#1f6aa5", "#1f6aa5"),
+            command=self._on_refresh_clicked
+        )
+        self.btn_refresh.pack(side="left", padx=2, pady=7)
 
         # ---------------------------------------------------------------------
         # 2. METRICS / STATS CARDS
@@ -1135,16 +1599,22 @@ class ModernAwToKimaiApp(ctk.CTk):
         self.lbl_unmatched_time.pack(anchor="w", padx=15, pady=(0, 8))
 
         # ---------------------------------------------------------------------
-        # 3. TABVIEW PRINCIPALE
+        # 3. AREA CONTENUTO PRINCIPALE (GIORNO vs SETTIMANA/MESE)
         # ---------------------------------------------------------------------
-        self.tabview = ctk.CTkTabview(self, corner_radius=10)
-        self.tabview.pack(fill="both", expand=True, padx=20, pady=(4, 10))
+        self.content_frame = ctk.CTkFrame(self, fg_color="transparent")
+        self.content_frame.pack(fill="both", expand=True, padx=20, pady=(4, 10))
+
+        self.tabview = ctk.CTkTabview(self.content_frame, corner_radius=10)
+        self.tabview.pack(fill="both", expand=True)
 
         self.tab_kimai = self.tabview.add(" 🕒 Intervalli pronti per Kimai ")
         self.tab_unmatched = self.tabview.add(" ❓ Attività non riconosciute ")
 
         self._build_matched_tab()
         self._build_unmatched_tab()
+
+        self.period_frame = ctk.CTkFrame(self.content_frame, corner_radius=10)
+        self._build_period_view()
 
         # ---------------------------------------------------------------------
         # 4. BOTTOM BAR
@@ -1235,6 +1705,64 @@ class ModernAwToKimaiApp(ctk.CTk):
         self.scroll_unmatched = ctk.CTkScrollableFrame(self.tab_unmatched, corner_radius=8)
         self.scroll_unmatched.pack(fill="both", expand=True, padx=5, pady=(0, 5))
 
+    def _build_period_view(self):
+        toolbar = ctk.CTkFrame(self.period_frame, height=38, fg_color="transparent")
+        toolbar.pack(fill="x", padx=12, pady=(10, 6))
+
+        self.chk_show_empty = ctk.CTkCheckBox(
+            toolbar,
+            text="Mostra giorni vuoti",
+            variable=self.var_show_empty_days,
+            font=ctk.CTkFont(size=12),
+            command=self._refresh_period_grid_view
+        )
+        self.chk_show_empty.pack(side="left", padx=(2, 16))
+
+        ctk.CTkButton(
+            toolbar,
+            text="Seleziona tutti",
+            width=115,
+            height=28,
+            fg_color=("gray82", "gray28"),
+            text_color=("gray10", "gray90"),
+            hover_color=("gray75", "gray36"),
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=lambda: self._set_all_period_days_selected(True)
+        ).pack(side="left", padx=(0, 6))
+
+        ctk.CTkButton(
+            toolbar,
+            text="Deseleziona tutti",
+            width=125,
+            height=28,
+            fg_color=("gray82", "gray28"),
+            text_color=("gray10", "gray90"),
+            hover_color=("gray75", "gray36"),
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=lambda: self._set_all_period_days_selected(False)
+        ).pack(side="left", padx=(0, 12))
+
+        self.lbl_period_selection = ctk.CTkLabel(
+            toolbar,
+            text="",
+            font=ctk.CTkFont(size=11, slant="italic"),
+            text_color=("gray45", "gray60")
+        )
+        self.lbl_period_selection.pack(side="right", padx=6)
+
+        hdr = ctk.CTkFrame(self.period_frame, height=28, fg_color="transparent")
+        hdr.pack(fill="x", padx=14, pady=(2, 6))
+
+        ctk.CTkLabel(hdr, text="INVIA", width=52, anchor="w", font=ctk.CTkFont(size=11, weight="bold"), text_color=("gray40", "gray60")).pack(side="left")
+        ctk.CTkLabel(hdr, text="DETTAGLIO", width=130, anchor="w", font=ctk.CTkFont(size=11, weight="bold"), text_color=("gray40", "gray60")).pack(side="left")
+        ctk.CTkLabel(hdr, text="GIORNO", width=160, anchor="w", font=ctk.CTkFont(size=11, weight="bold"), text_color=("gray40", "gray60")).pack(side="left")
+        ctk.CTkLabel(hdr, text="TOTALE", width=85, anchor="w", font=ctk.CTkFont(size=11, weight="bold"), text_color=("gray40", "gray60")).pack(side="left")
+        ctk.CTkLabel(hdr, text="BLOCCHI", width=85, anchor="w", font=ctk.CTkFont(size=11, weight="bold"), text_color=("gray40", "gray60")).pack(side="left")
+        ctk.CTkLabel(hdr, text="PROGETTI E DURATE", anchor="w", font=ctk.CTkFont(size=11, weight="bold"), text_color=("gray40", "gray60")).pack(side="left", fill="x", expand=True)
+
+        self.scroll_period = ctk.CTkScrollableFrame(self.period_frame, corner_radius=8)
+        self.scroll_period.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+
     def _open_settings(self):
         SettingsDialog(self, self._on_settings_saved)
 
@@ -1242,7 +1770,7 @@ class ModernAwToKimaiApp(ctk.CTk):
         self.settings = new_settings
         self.config = load_config()
         self._init_kimai_client()
-        self.load_day_data()
+        self.load_current_period()
 
     def _on_theme_change(self, mode: str):
         theme = "dark" if "Dark" in mode else "light"
@@ -1255,7 +1783,7 @@ class ModernAwToKimaiApp(ctk.CTk):
         if aw_online:
             self._show_aw_warning_banner(False)
             self._set_status("ActivityWatcher connesso!")
-            self.load_day_data()
+            self.load_current_period()
         else:
             messagebox.showwarning(
                 "Ancora Non Raggiungibile",
@@ -1304,42 +1832,104 @@ class ModernAwToKimaiApp(ctk.CTk):
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _has_any_manual_changes(self) -> bool:
+        if self.view_mode == "day":
+            return self.has_manual_changes
+        return any(d.get("has_manual_changes", False) for d in self.period_days_data.values())
+
     def _confirm_discard_manual_changes(self) -> bool:
-        if not self.has_manual_changes:
+        if not self._has_any_manual_changes():
             return True
+        scope = "questa data" if self.view_mode == "day" else "questo periodo"
         return messagebox.askyesno(
             "Modifiche manuali non inviate",
-            "Hai creato, modificato o eliminato intervalli per questa data.\n\n"
-            "Continuando perderai le modifiche manuali non ancora inviate a Kimai.\n"
-            "Vuoi continuare?",
+            f"Hai creato, modificato o eliminato intervalli per {scope}.\n\n"
+            f"Continuando perderai le modifiche manuali non ancora inviate a Kimai.\n"
+            f"Vuoi continuare?",
             icon="warning"
         )
+
+    def _update_navigation_ui(self):
+        if self.view_mode == "day":
+            self.btn_prev.configure(text="◀ Ieri")
+            self.btn_next.configure(text="Domani ▶")
+            self.btn_today.configure(text="Oggi")
+            self.btn_send_kimai.configure(text="🚀 Manda a Kimai")
+            self.var_date.set(self.current_date.strftime("%Y-%m-%d"))
+            self.lbl_period_range.pack_forget()
+            self.entry_date.pack(side="left")
+            self.period_frame.pack_forget()
+            self.tabview.pack(fill="both", expand=True)
+        else:
+            if self.view_mode == "week":
+                self.btn_prev.configure(text="◀ Sett. prec.")
+                self.btn_next.configure(text="Sett. succ. ▶")
+                self.btn_today.configure(text="Questa sett.")
+                self.btn_send_kimai.configure(text="🚀 Manda Settimana a Kimai")
+            else:
+                self.btn_prev.configure(text="◀ Mese prec.")
+                self.btn_next.configure(text="Mese succ. ▶")
+                self.btn_today.configure(text="Questo mese")
+                self.btn_send_kimai.configure(text="🚀 Manda Mese a Kimai")
+            self.lbl_period_range.configure(text=format_period_label(self.view_mode, self.current_date))
+            self.entry_date.pack_forget()
+            self.lbl_period_range.pack(side="left")
+            self.tabview.pack_forget()
+            self.period_frame.pack(fill="both", expand=True)
+
+    def _on_mode_change(self, selected_label: str):
+        mode_map = {"Giorno": "day", "Settimana": "week", "Mese": "month"}
+        new_mode = mode_map.get(selected_label, "day")
+        if new_mode == self.view_mode:
+            return
+        if not self._confirm_discard_manual_changes():
+            reverse_map = {"day": "Giorno", "week": "Settimana", "month": "Mese"}
+            self.mode_switch.set(reverse_map[self.view_mode])
+            return
+        self.view_mode = new_mode
+        self.has_manual_changes = False
+        self.period_days_data = {}
+        self._update_navigation_ui()
+        self.load_current_period()
 
     def _on_refresh_clicked(self):
         if not self._confirm_discard_manual_changes():
             return
-        self.load_day_data()
+        self.load_current_period()
 
-    def _on_prev_day(self):
+    def _on_prev_period(self):
         if not self._confirm_discard_manual_changes():
             return
-        self.current_date -= timedelta(days=1)
-        self.var_date.set(self.current_date.strftime("%Y-%m-%d"))
-        self.load_day_data()
+        if self.view_mode == "day":
+            self.current_date -= timedelta(days=1)
+        elif self.view_mode == "week":
+            self.current_date -= timedelta(days=7)
+        else:
+            first_day = self.current_date.replace(day=1)
+            prev_month_last = first_day - timedelta(days=1)
+            self.current_date = prev_month_last.replace(day=1)
+        self._update_navigation_ui()
+        self.load_current_period()
 
-    def _on_next_day(self):
+    def _on_next_period(self):
         if not self._confirm_discard_manual_changes():
             return
-        self.current_date += timedelta(days=1)
-        self.var_date.set(self.current_date.strftime("%Y-%m-%d"))
-        self.load_day_data()
+        if self.view_mode == "day":
+            self.current_date += timedelta(days=1)
+        elif self.view_mode == "week":
+            self.current_date += timedelta(days=7)
+        else:
+            days_in_month = calendar.monthrange(self.current_date.year, self.current_date.month)[1]
+            self.current_date = self.current_date.replace(day=days_in_month) + timedelta(days=1)
+        self._update_navigation_ui()
+        self.load_current_period()
 
     def _on_today(self):
         if not self._confirm_discard_manual_changes():
             return
         self.current_date = date.today()
-        self.var_date.set(self.current_date.strftime("%Y-%m-%d"))
-        self.load_day_data()
+        self._update_navigation_ui()
+        self.load_current_period()
 
     def _on_date_entered(self):
         text = self.var_date.get().strip()
@@ -1352,7 +1942,8 @@ class ModernAwToKimaiApp(ctk.CTk):
             self.var_date.set(self.current_date.strftime("%Y-%m-%d"))
             return
         self.current_date = new_date
-        self.load_day_data()
+        self._update_navigation_ui()
+        self.load_current_period()
 
     def _open_calendar(self):
         ModernCalendarDialog(self, self.current_date, self._on_date_from_calendar)
@@ -1361,8 +1952,8 @@ class ModernAwToKimaiApp(ctk.CTk):
         if not self._confirm_discard_manual_changes():
             return
         self.current_date = d
-        self.var_date.set(self.current_date.strftime("%Y-%m-%d"))
-        self.load_day_data()
+        self._update_navigation_ui()
+        self.load_current_period()
 
     def _open_new_block_dialog(self):
         def on_save(dt_start: datetime, dt_end: datetime, project_id: int, activity_id: int, rule_name: str, description: str):
@@ -1444,13 +2035,49 @@ class ModernAwToKimaiApp(ctk.CTk):
     def _set_status(self, msg: str):
         self.msg_queue.put(("status", msg))
 
+    def _set_nav_controls_state(self, state: str):
+        self.btn_refresh.configure(state=state)
+        self.btn_send_kimai.configure(state=state)
+        self.btn_prev.configure(state=state)
+        self.btn_next.configure(state=state)
+        self.btn_cal.configure(state=state)
+        self.btn_today.configure(state=state)
+        self.mode_switch.configure(state=state)
+
+    def _classify_and_merge_raw_events(
+        self,
+        raw_events: List[Dict[str, Any]],
+        classifier: EventClassifier,
+        merger: IntervalMerger
+    ) -> tuple[List[TimesheetBlock], List[TimesheetBlock]]:
+        if not raw_events:
+            return [], []
+        classified_events: List[ClassifiedEvent] = []
+        for ev in raw_events:
+            ts = datetime.fromisoformat(ev["timestamp"]).astimezone()
+            dur = float(ev.get("duration", 0.0))
+            data = ev.get("data", {})
+            classified = classifier.classify(data.get("app", ""), data.get("title", ""), ts, dur)
+            classified_events.append(classified)
+        blocks = merger.merge_events(classified_events)
+        matched = [b for b in blocks if not b.is_unmatched]
+        unmatched = [b for b in blocks if b.is_unmatched]
+        return matched, unmatched
+
+    def load_current_period(self):
+        if self.view_mode == "day":
+            self.load_day_data()
+        else:
+            self.load_period_data()
+
     def load_day_data(self):
         if self.is_loading:
             return
 
         self.is_loading = True
-        self.btn_refresh.configure(state="disabled")
-        self.btn_send_kimai.configure(state="disabled")
+        self._load_request_id += 1
+        req_id = self._load_request_id
+        self._set_nav_controls_state("disabled")
         self._set_status(f"Estrazione attività per {self.current_date.strftime('%d/%m/%Y')}...")
 
         target = self.current_date
@@ -1464,26 +2091,70 @@ class ModernAwToKimaiApp(ctk.CTk):
                 end_dt = datetime.combine(target, time.max).astimezone()
 
                 raw_events = aw.query_active_window_events(start_dt, end_dt)
-
                 classifier = EventClassifier(self.config)
-                classified_events: List[ClassifiedEvent] = []
-
-                for ev in raw_events:
-                    ts = datetime.fromisoformat(ev["timestamp"]).astimezone()
-                    dur = float(ev.get("duration", 0.0))
-                    data = ev.get("data", {})
-                    classified = classifier.classify(data.get("app", ""), data.get("title", ""), ts, dur)
-                    classified_events.append(classified)
-
                 merger = IntervalMerger(self.config)
-                blocks = merger.merge_events(classified_events)
+                matched, unmatched = self._classify_and_merge_raw_events(raw_events, classifier, merger)
 
-                matched = [b for b in blocks if not b.is_unmatched]
-                unmatched = [b for b in blocks if b.is_unmatched]
-
-                self.msg_queue.put(("blocks", (matched, unmatched)))
+                self.msg_queue.put(("blocks", (req_id, matched, unmatched)))
             except Exception as e:
+                self.msg_queue.put(("blocks", (req_id, [], [])))
                 self.msg_queue.put(("error", f"Errore estrazione:\n{e}"))
+            finally:
+                self.msg_queue.put(("finish_loading", None))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def load_period_data(self):
+        if self.is_loading:
+            return
+
+        self.is_loading = True
+        self._load_request_id += 1
+        req_id = self._load_request_id
+        self._set_nav_controls_state("disabled")
+
+        mode = self.view_mode
+        dates = get_period_dates(mode, self.current_date)
+        period_label = format_period_label(mode, self.current_date)
+        self._set_status(f"Estrazione periodo {period_label} (0/{len(dates)})...")
+
+        def worker():
+            period_data: Dict[date, Dict[str, Any]] = {}
+            try:
+                aw_url = self.settings.get("aw_url", "http://localhost:5600/api/0")
+                aw = ActivityWatcherClient(aw_url)
+
+                def on_progress(idx: int, total: int, d: date):
+                    self._set_status(f"Caricamento {period_label}: {idx}/{total} ({d.strftime('%d/%m')})...")
+
+                events_by_day = aw.query_active_window_events_for_dates(dates, on_progress=on_progress)
+                classifier = EventClassifier(self.config)
+                merger = IntervalMerger(self.config)
+
+                for d in dates:
+                    matched, unmatched = self._classify_and_merge_raw_events(
+                        events_by_day.get(d, []),
+                        classifier,
+                        merger
+                    )
+                    period_data[d] = {
+                        "matched": matched,
+                        "unmatched": unmatched,
+                        "selected": len(matched) > 0,
+                        "has_manual_changes": False
+                    }
+
+                self.msg_queue.put(("period_data", (req_id, period_data)))
+            except Exception as e:
+                for d in dates:
+                    period_data[d] = {
+                        "matched": [],
+                        "unmatched": [],
+                        "selected": False,
+                        "has_manual_changes": False
+                    }
+                self.msg_queue.put(("period_data", (req_id, period_data)))
+                self.msg_queue.put(("error", f"Errore estrazione periodo:\n{e}"))
             finally:
                 self.msg_queue.put(("finish_loading", None))
 
@@ -1491,8 +2162,205 @@ class ModernAwToKimaiApp(ctk.CTk):
 
     def _finish_loading(self):
         self.is_loading = False
-        self.btn_refresh.configure(state="normal")
-        self.btn_send_kimai.configure(state="normal")
+        self._set_nav_controls_state("normal")
+
+    def _summarize_day_projects(self, matched: List[TimesheetBlock]) -> str:
+        if not matched:
+            return ""
+        totals: Dict[str, float] = {}
+        for b in matched:
+            proj_info = self.projects_cache.get(b.project_id, {})
+            proj_name = proj_info.get("name") or b.rule_name
+            totals[proj_name] = totals.get(proj_name, 0.0) + b.total_span_seconds
+        ordered = sorted(totals.items(), key=lambda x: x[1], reverse=True)
+        return "  •  ".join(f"{name}: {format_duration(secs)}" for name, secs in ordered)
+
+    def _render_period_grid(self, period_days_data: Dict[date, Dict[str, Any]], reset_manual: bool = True):
+        self.period_days_data = period_days_data
+        if reset_manual:
+            self.has_manual_changes = False
+        self._refresh_period_grid_view()
+
+    def _refresh_period_grid_view(self):
+        for w in self.scroll_period.winfo_children():
+            w.destroy()
+        self.day_check_vars = {}
+
+        show_empty = self.var_show_empty_days.get()
+        sorted_dates = sorted(self.period_days_data.keys())
+        today = date.today()
+        visible_count = 0
+
+        for d in sorted_dates:
+            day_entry = self.period_days_data[d]
+            matched: List[TimesheetBlock] = day_entry["matched"]
+            unmatched: List[TimesheetBlock] = day_entry["unmatched"]
+            has_activity = len(matched) > 0 or len(unmatched) > 0
+
+            if not show_empty and not has_activity:
+                continue
+
+            visible_count += 1
+            day_total_secs = sum(b.total_span_seconds for b in matched)
+            unmatched_secs = sum(b.total_span_seconds for b in unmatched)
+            is_modified = day_entry.get("has_manual_changes", False)
+
+            var_sel = tk.BooleanVar(value=day_entry.get("selected", False) and len(matched) > 0)
+            self.day_check_vars[d] = var_sel
+
+            row = ctk.CTkFrame(self.scroll_period, corner_radius=8, fg_color=("gray92", "#23272d"), height=46)
+            row.pack(fill="x", pady=3, padx=2)
+
+            chk = ctk.CTkCheckBox(
+                row,
+                text="",
+                width=28,
+                variable=var_sel,
+                state="normal" if matched else "disabled",
+                command=lambda day=d, v=var_sel: self._on_day_selection_toggled(day, v.get())
+            )
+            chk.pack(side="left", padx=(10, 14), pady=8)
+
+            ctk.CTkButton(
+                row,
+                text="🔍 Vedi dettaglio",
+                width=118,
+                height=28,
+                fg_color=("#1f6aa5", "#1f6aa5"),
+                hover_color=("#165485", "#165485"),
+                font=ctk.CTkFont(size=11, weight="bold"),
+                command=lambda day=d: self._open_day_detail(day)
+            ).pack(side="left", padx=(0, 12), pady=6)
+
+            day_text = f"{WEEKDAY_SHORT_IT[d.weekday()]} {d.strftime('%d/%m/%Y')}"
+            if is_modified:
+                day_text += " *"
+            badge_fg = ("#fef3c7", "#78350f") if is_modified else (("#dbeafe", "#1e3a8a") if d == today else ("gray82", "#323842"))
+            badge_txt = ("#92400e", "#fde68a") if is_modified else (("#1e40af", "#93c5fd") if d == today else ("gray15", "gray90"))
+
+            ctk.CTkLabel(
+                row,
+                text=day_text,
+                width=145,
+                font=ctk.CTkFont(size=12, weight="bold"),
+                fg_color=badge_fg,
+                text_color=badge_txt,
+                corner_radius=6
+            ).pack(side="left", padx=(0, 14), pady=6)
+
+            ctk.CTkLabel(
+                row,
+                text=format_duration(day_total_secs) if day_total_secs > 0 else "0m",
+                width=75,
+                anchor="w",
+                font=ctk.CTkFont(size=12, weight="bold"),
+                text_color=("#16a34a", "#4ade80") if day_total_secs > 0 else ("gray50", "gray55")
+            ).pack(side="left", padx=(0, 10))
+
+            ctk.CTkLabel(
+                row,
+                text=f"{len(matched)} blocchi",
+                width=75,
+                anchor="w",
+                font=ctk.CTkFont(size=11, weight="bold"),
+                text_color=("#3498db", "#60a5fa") if matched else ("gray50", "gray55")
+            ).pack(side="left", padx=(0, 10))
+
+            if matched:
+                summary_text = self._summarize_day_projects(matched)
+                if unmatched_secs > 0:
+                    summary_text += f"  |  [Non ric.: {format_duration(unmatched_secs)}]"
+                summary_color = ("gray20", "gray85")
+            elif unmatched_secs > 0:
+                summary_text = f"[Solo attività non riconosciute: {format_duration(unmatched_secs)}]"
+                summary_color = ("#ea580c", "#fb923c")
+            else:
+                summary_text = "Nessuna attività registrata — clicca \"Vedi dettaglio\" per aggiungere intervalli."
+                summary_color = ("gray50", "gray55")
+
+            ctk.CTkLabel(
+                row,
+                text=summary_text,
+                width=0,
+                anchor="w",
+                font=ctk.CTkFont(size=11),
+                text_color=summary_color
+            ).pack(side="left", fill="x", expand=True, padx=(0, 10))
+
+        if visible_count == 0:
+            ctk.CTkLabel(
+                self.scroll_period,
+                text="Nessun giorno con attività in questo periodo. Spunta \"Mostra giorni vuoti\" per aggiungere ore manualmente.",
+                font=ctk.CTkFont(size=13, slant="italic"),
+                text_color=("gray50", "gray60")
+            ).pack(pady=40)
+
+        self._update_period_metrics()
+
+    def _on_day_selection_toggled(self, target_day: date, is_selected: bool):
+        if target_day in self.period_days_data:
+            self.period_days_data[target_day]["selected"] = is_selected
+        self._update_period_metrics()
+
+    def _set_all_period_days_selected(self, selected: bool):
+        for d, entry in self.period_days_data.items():
+            has_matched = len(entry["matched"]) > 0
+            entry["selected"] = selected and has_matched
+            if d in self.day_check_vars:
+                self.day_check_vars[d].set(entry["selected"])
+        self._update_period_metrics()
+
+    def _update_period_metrics(self):
+        selected_days = 0
+        days_with_matched = 0
+        total_blocks = 0
+        total_kimai_secs = 0.0
+        total_unmatched_secs = 0.0
+
+        for entry in self.period_days_data.values():
+            matched: List[TimesheetBlock] = entry["matched"]
+            unmatched: List[TimesheetBlock] = entry["unmatched"]
+            total_unmatched_secs += sum(b.total_span_seconds for b in unmatched)
+            if matched:
+                days_with_matched += 1
+                if entry.get("selected", False):
+                    selected_days += 1
+                    total_blocks += len(matched)
+                    total_kimai_secs += sum(b.total_span_seconds for b in matched)
+
+        self.lbl_kimai_time.configure(text=format_duration(total_kimai_secs))
+        self.lbl_blocks_count.configure(text=f"{total_blocks} blocchi ({selected_days}g)")
+        self.lbl_unmatched_time.configure(text=format_duration(total_unmatched_secs))
+        self.lbl_period_selection.configure(
+            text=f"{selected_days} di {days_with_matched} giorni selezionati per l'invio batch"
+        )
+        period_label = format_period_label(self.view_mode, self.current_date)
+        self._set_status(
+            f"Periodo {period_label}: {selected_days} giorni selezionati, {total_blocks} blocchi pronti per l'invio."
+        )
+
+    def _open_day_detail(self, target_day: date):
+        entry = self.period_days_data.get(target_day)
+        if not entry:
+            return
+
+        def on_day_changed(changed_day: date, updated_matched: List[TimesheetBlock]):
+            day_entry = self.period_days_data[changed_day]
+            day_entry["matched"] = updated_matched
+            day_entry["has_manual_changes"] = True
+            if updated_matched:
+                day_entry["selected"] = True
+            else:
+                day_entry["selected"] = False
+            self._refresh_period_grid_view()
+
+        DayDetailDialog(
+            self,
+            target_date=target_day,
+            matched_blocks=entry["matched"],
+            unmatched_blocks=entry["unmatched"],
+            on_change=on_day_changed
+        )
 
     def _show_error(self, err_msg: str):
         self._set_status(f"Errore: {err_msg}")
@@ -1703,23 +2571,45 @@ class ModernAwToKimaiApp(ctk.CTk):
         self._set_status(f"Dati aggiornati al {self.current_date.strftime('%d/%m/%Y')}. {len(matched)} blocchi pronti per l'invio.")
 
     def _confirm_and_send(self):
-        if not self.matched_blocks:
-            messagebox.showinfo("Nessun dato", "Non ci sono intervalli da inviare per questa data.")
-            return
-
         if not self.kimai_client:
             messagebox.showerror("Errore Kimai", "Configurazione Kimai non valida. Verifica in Impostazioni.")
             return
 
-        total_secs = sum(b.total_span_seconds for b in self.matched_blocks)
-        total_active = sum(b.active_duration for b in self.matched_blocks)
+        if self.view_mode == "day":
+            blocks_to_send = list(self.matched_blocks)
+            if not blocks_to_send:
+                messagebox.showinfo("Nessun dato", "Non ci sono intervalli da inviare per questa data.")
+                return
+            range_start = self.current_date
+            range_end = self.current_date
+            scope_desc = f"📅 Data: {self.current_date.strftime('%d/%m/%Y')}"
+        else:
+            selected_dates = sorted(
+                d for d, e in self.period_days_data.items()
+                if e.get("selected", False) and e.get("matched")
+            )
+            if not selected_dates:
+                messagebox.showinfo(
+                    "Nessun dato selezionato",
+                    "Seleziona almeno un giorno con intervalli da inviare a Kimai."
+                )
+                return
+            blocks_to_send = []
+            for d in selected_dates:
+                blocks_to_send.extend(self.period_days_data[d]["matched"])
+            range_start = selected_dates[0]
+            range_end = selected_dates[-1]
+            period_label = format_period_label(self.view_mode, self.current_date)
+            scope_desc = f"📅 Periodo: {period_label} ({len(selected_dates)} giorni selezionati)"
+
+        total_secs = sum(b.total_span_seconds for b in blocks_to_send)
+        total_active = sum(b.active_duration for b in blocks_to_send)
         dur_text = f"{format_duration(total_secs)} (attivo: {format_duration(total_active)})"
-        date_str = self.current_date.strftime("%d/%m/%Y")
 
         confirm = messagebox.askyesno(
             "Conferma invio a Kimai",
-            f"Vuoi inviare {len(self.matched_blocks)} blocchi di lavoro a Kimai?\n\n"
-            f"📅 Data: {date_str}\n"
+            f"Vuoi inviare {len(blocks_to_send)} blocchi di lavoro a Kimai?\n\n"
+            f"{scope_desc}\n"
             f"⏱️ Tempo totale: {dur_text}\n\n"
             f"I record già presenti con lo stesso orario non verranno duplicati.",
             icon="question"
@@ -1727,20 +2617,24 @@ class ModernAwToKimaiApp(ctk.CTk):
         if not confirm:
             return
 
-        self.btn_send_kimai.configure(state="disabled")
-        self._set_status("Invio dei timesheet a Kimai in corso...")
+        self.is_loading = True
+        self._set_nav_controls_state("disabled")
+        self._set_status(f"Verifica timesheet esistenti su Kimai ({range_start.strftime('%d/%m')} - {range_end.strftime('%d/%m')})...")
 
         def sync_worker():
             try:
-                start_dt = datetime.combine(self.current_date, time.min)
-                end_dt = datetime.combine(self.current_date, time.max)
+                start_dt = datetime.combine(range_start, time.min)
+                end_dt = datetime.combine(range_end, time.max)
                 existing = self.kimai_client.get_timesheets(start_dt, end_dt)
                 tag = self.config.get("settings", {}).get("tag", "ki-talii")
 
                 inserted = 0
                 skipped = 0
+                errors: List[str] = []
+                total_count = len(blocks_to_send)
 
-                for b in self.matched_blocks:
+                for idx, b in enumerate(blocks_to_send, start=1):
+                    self._set_status(f"Invio a Kimai: {idx}/{total_count} ({b.start.strftime('%d/%m %H:%M')})...")
                     is_dup = False
                     for ex in existing:
                         ex_begin = datetime.fromisoformat(ex["begin"]).astimezone()
@@ -1760,17 +2654,22 @@ class ModernAwToKimaiApp(ctk.CTk):
                     else:
                         desc = ""
 
-                    self.kimai_client.create_timesheet(
-                        begin=b.start,
-                        end=b.end,
-                        project_id=b.project_id,
-                        activity_id=b.activity_id,
-                        description=desc,
-                        tags=tag
-                    )
-                    inserted += 1
+                    try:
+                        self.kimai_client.create_timesheet(
+                            begin=b.start,
+                            end=b.end,
+                            project_id=b.project_id,
+                            activity_id=b.activity_id,
+                            description=desc,
+                            tags=tag
+                        )
+                        inserted += 1
+                    except Exception as block_err:
+                        errors.append(
+                            f"{b.start.strftime('%d/%m %H:%M')}-{b.end.strftime('%H:%M')} {b.rule_name}: {block_err}"
+                        )
 
-                self.msg_queue.put(("sync_complete", (inserted, skipped)))
+                self.msg_queue.put(("sync_complete", (inserted, skipped, errors)))
             except Exception as e:
                 self.msg_queue.put(("error", f"Errore durante l'invio a Kimai:\n{e}"))
             finally:
@@ -1778,14 +2677,36 @@ class ModernAwToKimaiApp(ctk.CTk):
 
         threading.Thread(target=sync_worker, daemon=True).start()
 
-    def _on_sync_complete(self, inserted: int, skipped: int):
-        self._set_status(f"Completato: {inserted} inseriti, {skipped} già presenti.")
-        messagebox.showinfo(
-            "Sincronizzazione completata",
-            f"✓ Operazione conclusa con successo!\n\n"
+    def _on_sync_complete(self, inserted: int, skipped: int, errors: List[str]):
+        if not errors:
+            self.has_manual_changes = False
+            for entry in self.period_days_data.values():
+                if entry.get("selected", False):
+                    entry["has_manual_changes"] = False
+            if self.view_mode != "day":
+                self._refresh_period_grid_view()
+
+        summary_status = f"Completato: {inserted} inseriti, {skipped} già presenti"
+        if errors:
+            summary_status += f", {len(errors)} errori"
+        self._set_status(summary_status + ".")
+
+        body = (
             f"• Inseriti su Kimai: {inserted}\n"
             f"• Già presenti (ignorati): {skipped}"
         )
+        if errors:
+            preview_errors = "\n".join(f"  - {e}" for e in errors[:5])
+            extra = f"\n  ... e altri {len(errors) - 5} errori." if len(errors) > 5 else ""
+            messagebox.showwarning(
+                "Sincronizzazione completata con errori",
+                f"Operazione conclusa con alcuni errori.\n\n{body}\n• Errori: {len(errors)}\n\n{preview_errors}{extra}"
+            )
+        else:
+            messagebox.showinfo(
+                "Sincronizzazione completata",
+                f"✓ Operazione conclusa con successo!\n\n{body}"
+            )
 
 
 def main():

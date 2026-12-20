@@ -1,6 +1,6 @@
 import requests
-from datetime import datetime, timezone
-from typing import Dict, List, Any, Optional
+from datetime import datetime, date, time, timezone
+from typing import Dict, List, Any, Optional, Callable
 
 
 class ActivityWatcherClient:
@@ -80,3 +80,56 @@ class ActivityWatcherClient:
             events.sort(key=lambda ev: ev.get("timestamp", ""))
             return events
         return []
+
+    def query_active_window_events_for_dates(
+        self,
+        dates: List[date],
+        on_progress: Optional[Callable[[int, int, date], None]] = None
+    ) -> Dict[date, List[Dict[str, Any]]]:
+        """Interroga ActivityWatcher giorno per giorno riutilizzando i bucket già rilevati."""
+        window_bucket, afk_bucket = self.get_window_and_afk_buckets()
+        if not window_bucket or not afk_bucket:
+            raise RuntimeError(
+                f"Bucket non trovati su ActivityWatcher. Window: {window_bucket}, AFK: {afk_bucket}"
+            )
+
+        query = [
+            f'window_events = flood(query_bucket("{window_bucket}"));',
+            f'afk_events = flood(query_bucket("{afk_bucket}"));',
+            'not_afk_events = filter_keyvals(afk_events, "status", ["not-afk"]);',
+            'active_window_events = filter_period_intersect(window_events, not_afk_events);',
+            'RETURN = active_window_events;'
+        ]
+        url = f"{self.base_url}/query/"
+        today = date.today()
+        results: Dict[date, List[Dict[str, Any]]] = {}
+        total = len(dates)
+
+        for idx, target_date in enumerate(dates, start=1):
+            if on_progress:
+                on_progress(idx, total, target_date)
+            if target_date > today:
+                results[target_date] = []
+                continue
+
+            start_dt = datetime.combine(target_date, time.min).astimezone()
+            end_dt = datetime.combine(target_date, time.max).astimezone()
+            start_iso = start_dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            end_iso = end_dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            payload = {
+                "query": query,
+                "timeperiods": [f"{start_iso}/{end_iso}"]
+            }
+            resp = requests.post(url, json=payload, timeout=20)
+            resp.raise_for_status()
+            data = resp.json()
+
+            if isinstance(data, list) and len(data) > 0:
+                events = data[0]
+                events.sort(key=lambda ev: ev.get("timestamp", ""))
+                results[target_date] = events
+            else:
+                results[target_date] = []
+
+        return results

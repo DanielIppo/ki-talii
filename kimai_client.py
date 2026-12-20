@@ -52,16 +52,30 @@ class KimaiClient:
         return resp.json()
 
     def get_timesheets(self, start_date: datetime, end_date: datetime) -> List[Dict[str, Any]]:
-        """Recupera i timesheet già registrati nell'intervallo specificato."""
+        """Recupera tutti i timesheet già registrati nell'intervallo specificato (con paginazione)."""
         url = f"{self.base_url}/timesheets"
-        params = {
-            "begin": start_date.strftime("%Y-%m-%dT00:00:00"),
-            "end": end_date.strftime("%Y-%m-%dT23:59:59"),
-            "size": 150
-        }
-        resp = requests.get(url, headers=self.headers, params=params, timeout=15)
-        resp.raise_for_status()
-        return resp.json()
+        page_size = 250
+        page = 1
+        all_items: List[Dict[str, Any]] = []
+
+        while True:
+            params = {
+                "begin": start_date.strftime("%Y-%m-%dT00:00:00"),
+                "end": end_date.strftime("%Y-%m-%dT23:59:59"),
+                "size": page_size,
+                "page": page
+            }
+            resp = requests.get(url, headers=self.headers, params=params, timeout=15)
+            resp.raise_for_status()
+            batch = resp.json()
+            if not batch:
+                break
+            all_items.extend(batch)
+            if len(batch) < page_size:
+                break
+            page += 1
+
+        return all_items
 
     def create_timesheet(
         self,
