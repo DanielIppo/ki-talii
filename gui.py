@@ -27,8 +27,14 @@ from settings_manager import (
     open_activitywatcher_download_page,
     export_kimai_projects_to_file
 )
+from llm_assistant import (
+    OllamaProvider,
+    AiAnalysisResult,
+    AiSuggestion,
+    analyze_period_with_llm
+)
 
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.5.2"
 
 WEEKDAY_SHORT_IT = ["Lun", "Mar", "Mer", "Gio", "Ven", "Sab", "Dom"]
 WEEKDAY_FULL_IT = ["Lunedì", "Martedì", "Mercoledì", "Giovedì", "Venerdì", "Sabato", "Domenica"]
@@ -38,21 +44,36 @@ MONTH_NAMES_IT = [
 ]
 
 
-def get_period_dates(mode: str, ref_date: date) -> List[date]:
+def get_period_dates(
+    mode: str,
+    ref_date: date,
+    custom_start: Optional[date] = None,
+    custom_end: Optional[date] = None
+) -> List[date]:
     if mode == "week":
         monday = ref_date - timedelta(days=ref_date.weekday())
         return [monday + timedelta(days=i) for i in range(7)]
     if mode == "month":
+        if custom_start is not None and custom_end is not None and custom_end >= custom_start:
+            total_days = (custom_end - custom_start).days + 1
+            return [custom_start + timedelta(days=i) for i in range(total_days)]
         days_in_month = calendar.monthrange(ref_date.year, ref_date.month)[1]
         return [date(ref_date.year, ref_date.month, d) for d in range(1, days_in_month + 1)]
     return [ref_date]
 
 
-def format_period_label(mode: str, ref_date: date) -> str:
+def format_period_label(
+    mode: str,
+    ref_date: date,
+    custom_start: Optional[date] = None,
+    custom_end: Optional[date] = None
+) -> str:
     if mode == "week":
         days = get_period_dates("week", ref_date)
         return f"{days[0].strftime('%d/%m')} - {days[-1].strftime('%d/%m/%Y')}"
     if mode == "month":
+        if custom_start is not None and custom_end is not None and custom_end >= custom_start:
+            return f"{custom_start.strftime('%d/%m/%Y')} - {custom_end.strftime('%d/%m/%Y')}"
         return f"{MONTH_NAMES_IT[ref_date.month]} {ref_date.year}"
     return ref_date.strftime("%Y-%m-%d")
 
@@ -361,6 +382,81 @@ class SettingsDialog(ctk.CTkToplevel):
         self.entry_aw_url.insert(0, self.settings.get("aw_url", "http://localhost:5600/api/0"))
         self.entry_aw_url.pack(fill="x", padx=15, pady=(2, 12))
 
+        # --- SEZIONE 5: ASSISTENTE AI LOCALE (OLLAMA - OPZIONALE) ---
+        sec_ai = ctk.CTkFrame(scroll, corner_radius=8)
+        sec_ai.pack(fill="x", padx=5, pady=8)
+
+        ctk.CTkLabel(
+            sec_ai,
+            text="ASSISTENTE AI LOCALE (OLLAMA - OPZIONALE)",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            text_color=("gray40", "gray60")
+        ).pack(anchor="w", padx=15, pady=(12, 4))
+
+        ctk.CTkLabel(
+            sec_ai,
+            text="Analizza il periodo rispetto al trend storico su Kimai e propone aggiustamenti\n"
+                 "che verranno applicati solo dopo la tua conferma esplicita.",
+            text_color=("gray30", "gray70"),
+            justify="left"
+        ).pack(anchor="w", padx=15, pady=(0, 8))
+
+        self.var_llm_enabled = tk.BooleanVar(value=bool(self.settings.get("llm_enabled", False)))
+        self.switch_llm_enabled = ctk.CTkSwitch(
+            sec_ai,
+            text="Abilita analisi AI locale (Ollama)",
+            variable=self.var_llm_enabled,
+            font=ctk.CTkFont(size=12, weight="bold")
+        )
+        self.switch_llm_enabled.pack(anchor="w", padx=15, pady=(2, 10))
+
+        ctk.CTkLabel(sec_ai, text="URL Server locale Ollama:").pack(anchor="w", padx=15, pady=(2, 0))
+        self.entry_llm_url = ctk.CTkEntry(sec_ai, placeholder_text="http://localhost:11434")
+        self.entry_llm_url.insert(0, self.settings.get("llm_base_url", "http://localhost:11434"))
+        self.entry_llm_url.pack(fill="x", padx=15, pady=(2, 8))
+
+        ai_row = ctk.CTkFrame(sec_ai, fg_color="transparent")
+        ai_row.pack(fill="x", padx=15, pady=(2, 8))
+
+        ai_col_model = ctk.CTkFrame(ai_row, fg_color="transparent")
+        ai_col_model.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        ctk.CTkLabel(ai_col_model, text="Modello Ollama (consigliato: gemma4:e4b):").pack(anchor="w")
+        current_model = str(self.settings.get("llm_model", "gemma4:e4b")).strip() or "gemma4:e4b"
+        model_values = [current_model]
+        for preset in ("gemma4:e4b", "gemma4:e2b"):
+            if preset not in model_values:
+                model_values.append(preset)
+        self.combo_llm_model = ctk.CTkComboBox(ai_col_model, values=model_values)
+        self.combo_llm_model.set(current_model)
+        self.combo_llm_model.pack(fill="x", pady=(2, 0))
+
+        ai_col_ctx = ctk.CTkFrame(ai_row, fg_color="transparent", width=130)
+        ai_col_ctx.pack(side="left")
+        ctk.CTkLabel(ai_col_ctx, text="Contesto (num_ctx):").pack(anchor="w")
+        self.entry_llm_ctx = ctk.CTkEntry(ai_col_ctx, width=130, justify="center")
+        self.entry_llm_ctx.insert(0, str(self.settings.get("llm_num_ctx", 4096)))
+        self.entry_llm_ctx.pack(pady=(2, 0))
+
+        ai_test_frame = ctk.CTkFrame(sec_ai, fg_color="transparent")
+        ai_test_frame.pack(fill="x", padx=15, pady=(4, 12))
+
+        self.btn_test_ollama = ctk.CTkButton(
+            ai_test_frame,
+            text="🧪 Verifica Ollama",
+            width=155,
+            command=self._test_ollama_connection
+        )
+        self.btn_test_ollama.pack(side="left")
+
+        self.lbl_ollama_test_res = ctk.CTkLabel(
+            ai_test_frame,
+            text="",
+            font=ctk.CTkFont(size=11, slant="italic"),
+            wraplength=360,
+            justify="left"
+        )
+        self.lbl_ollama_test_res.pack(side="left", padx=12)
+
         # Bottom buttons
         bottom_frame = ctk.CTkFrame(self, fg_color="transparent")
         bottom_frame.pack(fill="x", padx=25, pady=(5, 20))
@@ -452,17 +548,308 @@ class SettingsDialog(ctk.CTkToplevel):
         except Exception as e:
             messagebox.showerror("Errore Esportazione", f"Impossibile esportare i progetti:\n{e}")
 
+    def _test_ollama_connection(self):
+        url = self.entry_llm_url.get().strip() or "http://localhost:11434"
+        model = self.combo_llm_model.get().strip() or "gemma4:e4b"
+        raw_ctx = self.entry_llm_ctx.get().strip()
+        try:
+            num_ctx = max(1024, int(raw_ctx))
+        except ValueError:
+            num_ctx = 4096
+
+        self.lbl_ollama_test_res.configure(text="Verifica Ollama in corso...", text_color="gray60")
+        self.btn_test_ollama.configure(state="disabled")
+
+        def worker():
+            provider = OllamaProvider(base_url=url, model=model, num_ctx=num_ctx)
+            ok, msg, models = provider.test_connection()
+
+            def apply_ui():
+                if models:
+                    merged = list(models)
+                    for preset in (model, "gemma4:e4b", "gemma4:e2b"):
+                        if preset and preset not in merged:
+                            merged.append(preset)
+                    self.combo_llm_model.configure(values=merged)
+                    self.combo_llm_model.set(model)
+                self.lbl_ollama_test_res.configure(
+                    text=("✓ " if ok else "✗ ") + msg,
+                    text_color="#16a34a" if ok else "#dc2626"
+                )
+                self.btn_test_ollama.configure(state="normal")
+
+            self.after(0, apply_ui)
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def _save(self):
+        raw_ctx = self.entry_llm_ctx.get().strip()
+        try:
+            llm_num_ctx = max(1024, int(raw_ctx))
+        except ValueError:
+            messagebox.showerror(
+                "Errore Impostazioni",
+                "Il campo 'Contesto (num_ctx)' deve essere un numero intero (es. 4096).",
+                parent=self
+            )
+            return
+
         new_settings = {
             "kimai_url": self.entry_kimai_url.get().strip(),
             "kimai_username": self.entry_kimai_user.get().strip(),
             "kimai_token": self.entry_kimai_token.get().strip(),
             "rules_file": self.entry_rules_file.get().strip(),
             "aw_url": self.entry_aw_url.get().strip(),
-            "theme": self.settings.get("theme", "dark")
+            "theme": self.settings.get("theme", "dark"),
+            "llm_enabled": bool(self.var_llm_enabled.get()),
+            "llm_base_url": self.entry_llm_url.get().strip() or "http://localhost:11434",
+            "llm_model": self.combo_llm_model.get().strip() or "gemma4:e4b",
+            "llm_num_ctx": llm_num_ctx
         }
         save_settings(new_settings)
         self.on_save_callback(new_settings)
+        self.destroy()
+
+
+class AiReviewDialog(ctk.CTkToplevel):
+    def __init__(
+        self,
+        parent: "ModernAwToKimaiApp",
+        result: AiAnalysisResult,
+        period_label: str,
+        model_name: str,
+        on_apply
+    ):
+        super().__init__(parent)
+        self.result = result
+        self.on_apply = on_apply
+        self.check_vars: Dict[str, tk.BooleanVar] = {}
+
+        self.title(f"Analisi AI — {period_label}")
+        self.geometry("1040x700")
+        self.minsize(860, 520)
+        self.transient(parent)
+        self.grab_set()
+
+        self._build_ui(period_label, model_name)
+
+        self.update_idletasks()
+        px = parent.winfo_rootx() + (parent.winfo_width() - self.winfo_width()) // 2
+        py = parent.winfo_rooty() + (parent.winfo_height() - self.winfo_height()) // 2
+        self.geometry(f"+{max(0, px)}+{max(0, py)}")
+
+    def _build_ui(self, period_label: str, model_name: str):
+        header = ctk.CTkFrame(self, corner_radius=0, height=54)
+        header.pack(fill="x", side="top")
+
+        ctk.CTkLabel(
+            header,
+            text=f"✨ Analisi AI Locale ({model_name}) — {period_label}",
+            font=ctk.CTkFont(size=16, weight="bold")
+        ).pack(side="left", padx=20, pady=12)
+
+        stats_card = ctk.CTkFrame(self, corner_radius=10)
+        stats_card.pack(fill="x", padx=20, pady=(12, 8))
+
+        baseline_range_str = f"{self.result.baseline_start.strftime('%d/%m/%Y')} - {self.result.baseline_end.strftime('%d/%m/%Y')}"
+        if self.result.baseline_active_days > 0:
+            avg_daily = self.result.baseline_total_hours / self.result.baseline_active_days
+            meta_text = (
+                f"Periodo analizzato: {self.result.period_total_hours:.2f}h   |   "
+                f"Baseline Kimai ({baseline_range_str}): {self.result.baseline_total_hours:.2f}h "
+                f"su {self.result.baseline_active_days} giorni (media {avg_daily:.2f}h/g)"
+            )
+        else:
+            meta_text = (
+                f"Periodo analizzato: {self.result.period_total_hours:.2f}h   |   "
+                f"Baseline Kimai ({baseline_range_str}): nessun dato storico trovato"
+            )
+
+        ctk.CTkLabel(
+            stats_card,
+            text=meta_text,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            text_color=("gray30", "gray70")
+        ).pack(anchor="w", padx=15, pady=(10, 4))
+
+        ctk.CTkLabel(
+            stats_card,
+            text=self.result.summary,
+            font=ctk.CTkFont(size=12),
+            wraplength=960,
+            justify="left"
+        ).pack(anchor="w", padx=15, pady=(0, 10))
+
+        toolbar = ctk.CTkFrame(self, fg_color="transparent", height=34)
+        toolbar.pack(fill="x", padx=20, pady=(4, 4))
+
+        ctk.CTkLabel(
+            toolbar,
+            text=f"Proposte di aggiustamento ({len(self.result.suggestions)})",
+            font=ctk.CTkFont(size=13, weight="bold")
+        ).pack(side="left")
+
+        if self.result.discarded_count > 0:
+            ctk.CTkLabel(
+                toolbar,
+                text=f"({self.result.discarded_count} proposte non valide scartate automaticamente)",
+                font=ctk.CTkFont(size=11, slant="italic"),
+                text_color=("gray45", "gray60")
+            ).pack(side="left", padx=10)
+
+        if self.result.suggestions:
+            ctk.CTkButton(
+                toolbar,
+                text="Deseleziona tutte",
+                width=125,
+                height=28,
+                fg_color=("gray82", "gray28"),
+                text_color=("gray10", "gray90"),
+                hover_color=("gray75", "gray36"),
+                command=lambda: self._set_all(False)
+            ).pack(side="right", padx=(6, 0))
+
+            ctk.CTkButton(
+                toolbar,
+                text="Seleziona tutte",
+                width=115,
+                height=28,
+                fg_color=("gray82", "gray28"),
+                text_color=("gray10", "gray90"),
+                hover_color=("gray75", "gray36"),
+                command=lambda: self._set_all(True)
+            ).pack(side="right")
+
+        scroll = ctk.CTkScrollableFrame(self, corner_radius=10)
+        scroll.pack(fill="both", expand=True, padx=20, pady=(4, 10))
+
+        action_styles = {
+            "update_time": ("ORARIO", ("#dbeafe", "#1e3a8a"), ("#1e40af", "#93c5fd")),
+            "change_project_activity": ("PROGETTO/ATT.", ("#ede9fe", "#4c1d95"), ("#5b21b6", "#ddd6fe")),
+            "merge_blocks": ("UNISCI", ("#fef3c7", "#78350f"), ("#92400e", "#fde68a")),
+            "delete_block": ("ELIMINA", ("#fee2e2", "#7f1d1d"), ("#b91c1c", "#fecaca")),
+        }
+
+        if not self.result.suggestions:
+            ctk.CTkLabel(
+                scroll,
+                text="Nessuna correzione suggerita: gli intervalli risultano coerenti col trend.",
+                font=ctk.CTkFont(size=13, slant="italic"),
+                text_color=("#16a34a", "#4ade80")
+            ).pack(pady=40)
+        else:
+            for s in self.result.suggestions:
+                var = tk.BooleanVar(value=(s.confidence == "alta"))
+                self.check_vars[s.suggestion_id] = var
+
+                card = ctk.CTkFrame(scroll, corner_radius=8, fg_color=("gray92", "#23272d"))
+                card.pack(fill="x", pady=4, padx=2)
+
+                top_row = ctk.CTkFrame(card, fg_color="transparent")
+                top_row.pack(fill="x", padx=10, pady=(8, 2))
+
+                ctk.CTkCheckBox(top_row, text="", width=28, variable=var).pack(side="left", padx=(0, 6))
+
+                label_txt, bg_col, fg_col = action_styles.get(
+                    s.action, (s.action.upper(), ("gray80", "#3a3f4a"), ("gray10", "gray90"))
+                )
+                ctk.CTkLabel(
+                    top_row,
+                    text=label_txt,
+                    width=105,
+                    font=ctk.CTkFont(size=10, weight="bold"),
+                    fg_color=bg_col,
+                    text_color=fg_col,
+                    corner_radius=6
+                ).pack(side="left", padx=(0, 8))
+
+                ctk.CTkLabel(
+                    top_row,
+                    text=f"{WEEKDAY_SHORT_IT[s.target_date.weekday()]} {s.target_date.strftime('%d/%m/%Y')}",
+                    font=ctk.CTkFont(size=11, weight="bold")
+                ).pack(side="left", padx=(0, 10))
+
+                conf_color = "#16a34a" if s.confidence == "alta" else ("#d97706" if s.confidence == "media" else "gray55")
+                ctk.CTkLabel(
+                    top_row,
+                    text=f"Confidenza: {s.confidence}",
+                    font=ctk.CTkFont(size=10, weight="bold"),
+                    text_color=conf_color
+                ).pack(side="right", padx=6)
+
+                ctk.CTkLabel(
+                    card,
+                    text=f"Prima: {s.raw_before_summary}",
+                    font=ctk.CTkFont(size=11),
+                    text_color=("gray40", "gray60"),
+                    wraplength=920,
+                    justify="left"
+                ).pack(anchor="w", padx=44, pady=(1, 0))
+
+                ctk.CTkLabel(
+                    card,
+                    text=f"Dopo:  {s.raw_after_summary}",
+                    font=ctk.CTkFont(size=11, weight="bold"),
+                    wraplength=920,
+                    justify="left"
+                ).pack(anchor="w", padx=44, pady=(1, 2))
+
+                ctk.CTkLabel(
+                    card,
+                    text=f"Motivo: {s.reason}",
+                    font=ctk.CTkFont(size=11, slant="italic"),
+                    text_color=("gray30", "gray70"),
+                    wraplength=920,
+                    justify="left"
+                ).pack(anchor="w", padx=44, pady=(0, 8))
+
+        bottom = ctk.CTkFrame(self, corner_radius=0, height=58)
+        bottom.pack(fill="x", side="bottom")
+
+        ctk.CTkLabel(
+            bottom,
+            text="Le modifiche selezionate vengono applicate solo in anteprima: potrai revisionarle prima dell'invio a Kimai.",
+            font=ctk.CTkFont(size=11, slant="italic"),
+            text_color=("gray40", "gray65")
+        ).pack(side="left", padx=20)
+
+        ctk.CTkButton(
+            bottom,
+            text="Chiudi senza modifiche",
+            width=165,
+            height=34,
+            fg_color=("gray78", "gray30"),
+            text_color=("gray10", "gray90"),
+            hover_color=("gray70", "gray40"),
+            command=self.destroy
+        ).pack(side="right", padx=(8, 20), pady=12)
+
+        if self.result.suggestions:
+            ctk.CTkButton(
+                bottom,
+                text="Applica selezionate",
+                width=165,
+                height=34,
+                fg_color="#107c41",
+                hover_color="#0e6b38",
+                font=ctk.CTkFont(size=12, weight="bold"),
+                command=self._apply_selected
+            ).pack(side="right", pady=12)
+
+    def _set_all(self, value: bool):
+        for var in self.check_vars.values():
+            var.set(value)
+
+    def _apply_selected(self):
+        selected = [s for s in self.result.suggestions if self.check_vars.get(s.suggestion_id) and self.check_vars[s.suggestion_id].get()]
+        if not selected:
+            messagebox.showinfo(
+                "Nessuna proposta selezionata",
+                "Seleziona almeno una proposta da applicare oppure chiudi la finestra.",
+                parent=self
+            )
+            return
+        self.on_apply(selected)
         self.destroy()
 
 
@@ -1317,6 +1704,10 @@ class ModernAwToKimaiApp(ctk.CTk):
         # Stato
         self.view_mode = "day"  # "day" | "week" | "month"
         self.current_date = date.today()
+        self.custom_range_active = False
+        self.range_start: Optional[date] = None
+        self.range_end: Optional[date] = None
+        self._updating_range_inputs = False
         self.matched_blocks: List[TimesheetBlock] = []
         self.unmatched_blocks: List[TimesheetBlock] = []
         self.period_days_data: Dict[date, Dict[str, Any]] = {}
@@ -1370,6 +1761,9 @@ class ModernAwToKimaiApp(ctk.CTk):
                 elif msg_type == "sync_complete":
                     inserted, skipped, errors = data
                     self._on_sync_complete(inserted, skipped, errors)
+                elif msg_type == "ai_analysis_complete":
+                    result, block_registry, period_label, model_name = data
+                    self._on_ai_analysis_complete(result, block_registry, period_label, model_name)
         except Exception as e:
             print(f"Queue error: {e}")
         finally:
@@ -1574,6 +1968,18 @@ class ModernAwToKimaiApp(ctk.CTk):
         )
         self.btn_refresh.pack(side="left", padx=2, pady=7)
 
+        self.btn_ai_analyze = ctk.CTkButton(
+            self.nav_frame,
+            text="✨ Analizza con AI",
+            width=135,
+            height=30,
+            fg_color=("#6d28d9", "#5b21b6"),
+            hover_color=("#5b21b6", "#4c1d95"),
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._on_analyze_with_ai_clicked
+        )
+        self.btn_ai_analyze.pack(side="left", padx=(10, 2), pady=7)
+
         # ---------------------------------------------------------------------
         # 2. METRICS / STATS CARDS
         # ---------------------------------------------------------------------
@@ -1706,8 +2112,85 @@ class ModernAwToKimaiApp(ctk.CTk):
         self.scroll_unmatched.pack(fill="both", expand=True, padx=5, pady=(0, 5))
 
     def _build_period_view(self):
-        toolbar = ctk.CTkFrame(self.period_frame, height=38, fg_color="transparent")
-        toolbar.pack(fill="x", padx=12, pady=(10, 6))
+        self.month_range_frame = ctk.CTkFrame(self.period_frame, height=38, fg_color=("gray88", "#1e2228"), corner_radius=8)
+
+        ctk.CTkLabel(
+            self.month_range_frame,
+            text="Intervallo Da / A:",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            text_color=("gray30", "gray70")
+        ).pack(side="left", padx=(12, 8), pady=6)
+
+        ctk.CTkLabel(self.month_range_frame, text="Da:", font=ctk.CTkFont(size=11)).pack(side="left", padx=(0, 4))
+        self.var_range_from = tk.StringVar()
+        self.entry_range_from = ctk.CTkEntry(
+            self.month_range_frame,
+            textvariable=self.var_range_from,
+            width=108,
+            height=28,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            justify="center"
+        )
+        self.entry_range_from.pack(side="left", padx=(0, 2), pady=5)
+        self.entry_range_from.bind("<Return>", lambda e: self._apply_custom_month_range())
+        self.var_range_from.trace_add("write", lambda *_: self._on_range_from_changed())
+
+        ctk.CTkButton(
+            self.month_range_frame,
+            text="📅",
+            width=30,
+            height=28,
+            fg_color=("gray80", "gray28"),
+            text_color=("gray10", "gray90"),
+            hover_color=("gray72", "gray36"),
+            command=self._open_range_from_calendar
+        ).pack(side="left", padx=(0, 10), pady=5)
+
+        ctk.CTkLabel(self.month_range_frame, text="A:", font=ctk.CTkFont(size=11)).pack(side="left", padx=(0, 4))
+        self.var_range_to = tk.StringVar()
+        self.entry_range_to = ctk.CTkEntry(
+            self.month_range_frame,
+            textvariable=self.var_range_to,
+            width=108,
+            height=28,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            justify="center"
+        )
+        self.entry_range_to.pack(side="left", padx=(0, 2), pady=5)
+        self.entry_range_to.bind("<Return>", lambda e: self._apply_custom_month_range())
+
+        ctk.CTkButton(
+            self.month_range_frame,
+            text="📅",
+            width=30,
+            height=28,
+            fg_color=("gray80", "gray28"),
+            text_color=("gray10", "gray90"),
+            hover_color=("gray72", "gray36"),
+            command=self._open_range_to_calendar
+        ).pack(side="left", padx=(0, 10), pady=5)
+
+        self.btn_apply_range = ctk.CTkButton(
+            self.month_range_frame,
+            text="Applica",
+            width=76,
+            height=28,
+            fg_color=("#1f6aa5", "#1f6aa5"),
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=self._apply_custom_month_range
+        )
+        self.btn_apply_range.pack(side="left", padx=(0, 10), pady=5)
+
+        ctk.CTkLabel(
+            self.month_range_frame,
+            text="(imposta automaticamente \"A\" a +30 giorni da \"Da\")",
+            font=ctk.CTkFont(size=10, slant="italic"),
+            text_color=("gray45", "gray60")
+        ).pack(side="left", padx=(0, 8))
+
+        self.period_toolbar = ctk.CTkFrame(self.period_frame, height=38, fg_color="transparent")
+        self.period_toolbar.pack(fill="x", padx=12, pady=(10, 6))
+        toolbar = self.period_toolbar
 
         self.chk_show_empty = ctk.CTkCheckBox(
             toolbar,
@@ -1849,6 +2332,94 @@ class ModernAwToKimaiApp(ctk.CTk):
             icon="warning"
         )
 
+    def _get_active_period_dates(self) -> List[date]:
+        if self.view_mode == "month" and self.custom_range_active:
+            return get_period_dates(self.view_mode, self.current_date, self.range_start, self.range_end)
+        return get_period_dates(self.view_mode, self.current_date)
+
+    def _get_active_period_label(self) -> str:
+        if self.view_mode == "month" and self.custom_range_active:
+            return format_period_label(self.view_mode, self.current_date, self.range_start, self.range_end)
+        return format_period_label(self.view_mode, self.current_date)
+
+    def _sync_month_range_inputs_from_current_period(self):
+        days = self._get_active_period_dates()
+        if not days:
+            return
+        self._updating_range_inputs = True
+        try:
+            self.var_range_from.set(days[0].strftime("%Y-%m-%d"))
+            self.var_range_to.set(days[-1].strftime("%Y-%m-%d"))
+        finally:
+            self._updating_range_inputs = False
+
+    def _on_range_from_changed(self):
+        if self._updating_range_inputs:
+            return
+        raw_from = self.var_range_from.get().strip()
+        try:
+            d_from = datetime.strptime(raw_from, "%Y-%m-%d").date()
+        except ValueError:
+            return
+        self._updating_range_inputs = True
+        try:
+            self.var_range_to.set((d_from + timedelta(days=30)).strftime("%Y-%m-%d"))
+        finally:
+            self._updating_range_inputs = False
+
+    def _open_range_from_calendar(self):
+        try:
+            initial = datetime.strptime(self.var_range_from.get().strip(), "%Y-%m-%d").date()
+        except ValueError:
+            initial = self.current_date
+
+        def on_pick(d: date):
+            self._updating_range_inputs = True
+            try:
+                self.var_range_from.set(d.strftime("%Y-%m-%d"))
+                self.var_range_to.set((d + timedelta(days=30)).strftime("%Y-%m-%d"))
+            finally:
+                self._updating_range_inputs = False
+
+        ModernCalendarDialog(self, initial, on_pick)
+
+    def _open_range_to_calendar(self):
+        try:
+            initial = datetime.strptime(self.var_range_to.get().strip(), "%Y-%m-%d").date()
+        except ValueError:
+            initial = self.current_date
+
+        def on_pick(d: date):
+            self._updating_range_inputs = True
+            try:
+                self.var_range_to.set(d.strftime("%Y-%m-%d"))
+            finally:
+                self._updating_range_inputs = False
+
+        ModernCalendarDialog(self, initial, on_pick)
+
+    def _apply_custom_month_range(self):
+        if self.is_loading:
+            return
+        try:
+            d_from = datetime.strptime(self.var_range_from.get().strip(), "%Y-%m-%d").date()
+            d_to = datetime.strptime(self.var_range_to.get().strip(), "%Y-%m-%d").date()
+        except ValueError:
+            messagebox.showerror("Errore Date", "Usa il formato YYYY-MM-DD per entrambi i campi Da e A (es. 2026-11-15).")
+            return
+        if d_to < d_from:
+            messagebox.showerror("Intervallo non valido", "La data \"A\" deve essere uguale o successiva alla data \"Da\".")
+            return
+        if not self._confirm_discard_manual_changes():
+            self._sync_month_range_inputs_from_current_period()
+            return
+        self.custom_range_active = True
+        self.range_start = d_from
+        self.range_end = d_to
+        self.current_date = d_from
+        self._update_navigation_ui()
+        self.load_current_period()
+
     def _update_navigation_ui(self):
         if self.view_mode == "day":
             self.btn_prev.configure(text="◀ Ieri")
@@ -1858,6 +2429,7 @@ class ModernAwToKimaiApp(ctk.CTk):
             self.var_date.set(self.current_date.strftime("%Y-%m-%d"))
             self.lbl_period_range.pack_forget()
             self.entry_date.pack(side="left")
+            self.month_range_frame.pack_forget()
             self.period_frame.pack_forget()
             self.tabview.pack(fill="both", expand=True)
         else:
@@ -1866,12 +2438,17 @@ class ModernAwToKimaiApp(ctk.CTk):
                 self.btn_next.configure(text="Sett. succ. ▶")
                 self.btn_today.configure(text="Questa sett.")
                 self.btn_send_kimai.configure(text="🚀 Manda Settimana a Kimai")
+                self.month_range_frame.pack_forget()
             else:
                 self.btn_prev.configure(text="◀ Mese prec.")
                 self.btn_next.configure(text="Mese succ. ▶")
                 self.btn_today.configure(text="Questo mese")
-                self.btn_send_kimai.configure(text="🚀 Manda Mese a Kimai")
-            self.lbl_period_range.configure(text=format_period_label(self.view_mode, self.current_date))
+                self.btn_send_kimai.configure(
+                    text="🚀 Manda Periodo a Kimai" if self.custom_range_active else "🚀 Manda Mese a Kimai"
+                )
+                self._sync_month_range_inputs_from_current_period()
+                self.month_range_frame.pack(fill="x", padx=12, pady=(10, 0), before=self.period_toolbar)
+            self.lbl_period_range.configure(text=self._get_active_period_label())
             self.entry_date.pack_forget()
             self.lbl_period_range.pack(side="left")
             self.tabview.pack_forget()
@@ -1887,6 +2464,9 @@ class ModernAwToKimaiApp(ctk.CTk):
             self.mode_switch.set(reverse_map[self.view_mode])
             return
         self.view_mode = new_mode
+        self.custom_range_active = False
+        self.range_start = None
+        self.range_end = None
         self.has_manual_changes = False
         self.period_days_data = {}
         self._update_navigation_ui()
@@ -1900,6 +2480,9 @@ class ModernAwToKimaiApp(ctk.CTk):
     def _on_prev_period(self):
         if not self._confirm_discard_manual_changes():
             return
+        self.custom_range_active = False
+        self.range_start = None
+        self.range_end = None
         if self.view_mode == "day":
             self.current_date -= timedelta(days=1)
         elif self.view_mode == "week":
@@ -1914,6 +2497,9 @@ class ModernAwToKimaiApp(ctk.CTk):
     def _on_next_period(self):
         if not self._confirm_discard_manual_changes():
             return
+        self.custom_range_active = False
+        self.range_start = None
+        self.range_end = None
         if self.view_mode == "day":
             self.current_date += timedelta(days=1)
         elif self.view_mode == "week":
@@ -1927,6 +2513,9 @@ class ModernAwToKimaiApp(ctk.CTk):
     def _on_today(self):
         if not self._confirm_discard_manual_changes():
             return
+        self.custom_range_active = False
+        self.range_start = None
+        self.range_end = None
         self.current_date = date.today()
         self._update_navigation_ui()
         self.load_current_period()
@@ -1941,6 +2530,9 @@ class ModernAwToKimaiApp(ctk.CTk):
         if not self._confirm_discard_manual_changes():
             self.var_date.set(self.current_date.strftime("%Y-%m-%d"))
             return
+        self.custom_range_active = False
+        self.range_start = None
+        self.range_end = None
         self.current_date = new_date
         self._update_navigation_ui()
         self.load_current_period()
@@ -1951,6 +2543,9 @@ class ModernAwToKimaiApp(ctk.CTk):
     def _on_date_from_calendar(self, d: date):
         if not self._confirm_discard_manual_changes():
             return
+        self.custom_range_active = False
+        self.range_start = None
+        self.range_end = None
         self.current_date = d
         self._update_navigation_ui()
         self.load_current_period()
@@ -2037,12 +2632,220 @@ class ModernAwToKimaiApp(ctk.CTk):
 
     def _set_nav_controls_state(self, state: str):
         self.btn_refresh.configure(state=state)
+        self.btn_ai_analyze.configure(state=state)
+        self.btn_apply_range.configure(state=state)
         self.btn_send_kimai.configure(state=state)
         self.btn_prev.configure(state=state)
         self.btn_next.configure(state=state)
         self.btn_cal.configure(state=state)
         self.btn_today.configure(state=state)
         self.mode_switch.configure(state=state)
+
+    def _on_analyze_with_ai_clicked(self):
+        if self.is_loading:
+            return
+
+        if not self.settings.get("llm_enabled", False):
+            open_cfg = messagebox.askyesno(
+                "AI locale disattivata",
+                "L'analisi AI locale è disattivata.\n\n"
+                "Abilitala da ⚙️ Impostazioni (sezione Assistente AI Locale - Ollama).\n"
+                "Vuoi aprire le Impostazioni adesso?",
+                icon="info"
+            )
+            if open_cfg:
+                self._open_settings()
+            return
+
+        if self.view_mode == "day":
+            blocks_by_date = {self.current_date: list(self.matched_blocks)}
+            period_start = self.current_date
+            period_end = self.current_date
+            period_label = self.current_date.strftime("%d/%m/%Y")
+        else:
+            period_dates = self._get_active_period_dates()
+            period_start = period_dates[0]
+            period_end = period_dates[-1]
+            period_label = self._get_active_period_label()
+            blocks_by_date = {
+                d: list(e["matched"])
+                for d, e in self.period_days_data.items()
+                if e.get("matched")
+            }
+
+        total_blocks = sum(len(v) for v in blocks_by_date.values())
+        if total_blocks == 0:
+            messagebox.showinfo(
+                "Nessun intervallo da analizzare",
+                "Non ci sono blocchi pronti per Kimai nel periodo selezionato."
+            )
+            return
+
+        llm_url = self.settings.get("llm_base_url", "http://localhost:11434")
+        llm_model = self.settings.get("llm_model", "gemma4:e4b")
+        llm_num_ctx = int(self.settings.get("llm_num_ctx", 4096) or 4096)
+
+        self.is_loading = True
+        self._set_nav_controls_state("disabled")
+        self._set_status(f"Avvio analisi AI con {llm_model}...")
+
+        view_mode_snapshot = self.view_mode
+
+        def ai_worker():
+            try:
+                provider = OllamaProvider(base_url=llm_url, model=llm_model, num_ctx=llm_num_ctx)
+                ok, msg, _ = provider.test_connection()
+                if not ok:
+                    self.msg_queue.put(("error", msg))
+                    return
+
+                result, block_registry = analyze_period_with_llm(
+                    provider=provider,
+                    kimai_client=self.kimai_client,
+                    view_mode=view_mode_snapshot,
+                    period_start=period_start,
+                    period_end=period_end,
+                    blocks_by_date=blocks_by_date,
+                    projects_cache=self.projects_cache,
+                    activities_cache=self.activities_cache,
+                    activities_raw_cache=self.activities_raw_cache,
+                    on_status=self._set_status
+                )
+                self.msg_queue.put(("ai_analysis_complete", (result, block_registry, period_label, llm_model)))
+            except Exception as e:
+                self.msg_queue.put(("error", f"Errore durante l'analisi AI:\n{e}"))
+            finally:
+                self.msg_queue.put(("finish_loading", None))
+
+        threading.Thread(target=ai_worker, daemon=True).start()
+
+    def _on_ai_analysis_complete(
+        self,
+        result: AiAnalysisResult,
+        block_registry: Dict[int, tuple[date, TimesheetBlock]],
+        period_label: str,
+        model_name: str
+    ):
+        self._set_status(f"Analisi AI completata: {len(result.suggestions)} proposte trovate.")
+
+        def on_apply(selected_suggestions: List[AiSuggestion]):
+            self._apply_ai_suggestions(selected_suggestions, block_registry)
+
+        AiReviewDialog(
+            self,
+            result=result,
+            period_label=period_label,
+            model_name=model_name,
+            on_apply=on_apply
+        )
+
+    def _apply_ai_suggestions(
+        self,
+        suggestions: List[AiSuggestion],
+        block_registry: Dict[int, tuple[date, TimesheetBlock]]
+    ):
+        used_ids = set()
+        applied = 0
+        skipped_conflicts = 0
+        touched_dates = set()
+
+        def get_day_list(d: date) -> Optional[List[TimesheetBlock]]:
+            if self.view_mode == "day":
+                return self.matched_blocks if d == self.current_date else None
+            entry = self.period_days_data.get(d)
+            return entry["matched"] if entry is not None else None
+
+        for s in suggestions:
+            if any(tid in used_ids for tid in s.target_block_ids):
+                skipped_conflicts += 1
+                continue
+
+            day_list = get_day_list(s.target_date)
+            if day_list is None:
+                skipped_conflicts += 1
+                continue
+
+            targets = [block_registry[tid][1] for tid in s.target_block_ids if tid in block_registry]
+            if any(t not in day_list for t in targets):
+                skipped_conflicts += 1
+                continue
+
+            if s.action == "delete_block":
+                day_list.remove(targets[0])
+                applied += 1
+            elif s.action == "update_time":
+                b = targets[0]
+                b.start = s.proposed_start
+                b.end = s.proposed_end
+                if b.is_manual:
+                    b.active_duration = b.total_span_seconds
+                else:
+                    b.is_modified = True
+                applied += 1
+            elif s.action == "change_project_activity":
+                b = targets[0]
+                b.project_id = s.proposed_project_id
+                b.activity_id = s.proposed_activity_id
+                p_info = self.projects_cache.get(b.project_id, {})
+                b.rule_name = p_info.get("name") or b.rule_name
+                b.is_modified = True
+                applied += 1
+            elif s.action == "merge_blocks":
+                merged_apps = set()
+                merged_titles = []
+                total_active = 0.0
+                for t in sorted(targets, key=lambda x: (x.start, x.end)):
+                    merged_apps.update(t.apps)
+                    total_active += t.active_duration
+                    for title in t.sample_titles:
+                        if title not in merged_titles and len(merged_titles) < 6:
+                            merged_titles.append(title)
+                    day_list.remove(t)
+                p_info = self.projects_cache.get(s.proposed_project_id, {})
+                merged_block = TimesheetBlock(
+                    project_id=s.proposed_project_id,
+                    activity_id=s.proposed_activity_id,
+                    rule_name=p_info.get("name") or targets[0].rule_name,
+                    start=s.proposed_start,
+                    end=s.proposed_end,
+                    active_duration=total_active,
+                    apps=merged_apps,
+                    sample_titles=merged_titles,
+                    is_unmatched=False,
+                    is_manual=False,
+                    is_modified=True,
+                    custom_description=s.proposed_description
+                )
+                day_list.append(merged_block)
+                applied += 1
+            else:
+                skipped_conflicts += 1
+                continue
+
+            used_ids.update(s.target_block_ids)
+            touched_dates.add(s.target_date)
+            day_list.sort(key=lambda b: (b.start, b.end))
+
+        if self.view_mode == "day":
+            if applied > 0:
+                self.has_manual_changes = True
+            self._render_blocks(self.matched_blocks, self.unmatched_blocks, reset_manual=False)
+        else:
+            for d in touched_dates:
+                entry = self.period_days_data.get(d)
+                if entry is not None:
+                    entry["has_manual_changes"] = True
+                    entry["selected"] = len(entry["matched"]) > 0
+            self._refresh_period_grid_view()
+
+        msg = f"Applicate {applied} proposte AI in anteprima."
+        if skipped_conflicts:
+            msg += f" ({skipped_conflicts} saltate per conflitto su blocchi già modificati.)"
+        self._set_status(msg)
+        messagebox.showinfo(
+            "Proposte applicate",
+            f"✓ {msg}\n\nControlla e revisiona gli intervalli prima di premere \"Manda a Kimai\"."
+        )
 
     def _classify_and_merge_raw_events(
         self,
@@ -2114,8 +2917,8 @@ class ModernAwToKimaiApp(ctk.CTk):
         self._set_nav_controls_state("disabled")
 
         mode = self.view_mode
-        dates = get_period_dates(mode, self.current_date)
-        period_label = format_period_label(mode, self.current_date)
+        dates = self._get_active_period_dates()
+        period_label = self._get_active_period_label()
         self._set_status(f"Estrazione periodo {period_label} (0/{len(dates)})...")
 
         def worker():
@@ -2334,7 +3137,7 @@ class ModernAwToKimaiApp(ctk.CTk):
         self.lbl_period_selection.configure(
             text=f"{selected_days} di {days_with_matched} giorni selezionati per l'invio batch"
         )
-        period_label = format_period_label(self.view_mode, self.current_date)
+        period_label = self._get_active_period_label()
         self._set_status(
             f"Periodo {period_label}: {selected_days} giorni selezionati, {total_blocks} blocchi pronti per l'invio."
         )
@@ -2599,7 +3402,7 @@ class ModernAwToKimaiApp(ctk.CTk):
                 blocks_to_send.extend(self.period_days_data[d]["matched"])
             range_start = selected_dates[0]
             range_end = selected_dates[-1]
-            period_label = format_period_label(self.view_mode, self.current_date)
+            period_label = self._get_active_period_label()
             scope_desc = f"📅 Periodo: {period_label} ({len(selected_dates)} giorni selezionati)"
 
         total_secs = sum(b.total_span_seconds for b in blocks_to_send)

@@ -42,7 +42,11 @@ def load_settings() -> Dict[str, Any]:
         "kimai_token": "",
         "aw_url": "http://localhost:5600/api/0",
         "rules_file": "",
-        "theme": "dark"
+        "theme": "dark",
+        "llm_enabled": False,
+        "llm_base_url": "http://localhost:11434",
+        "llm_model": "gemma4:e4b",
+        "llm_num_ctx": 4096
     }
 
     # Carica da .env se presente come fallback
