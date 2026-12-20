@@ -29,6 +29,9 @@ class TimesheetBlock:
     apps: Set[str] = field(default_factory=set)
     sample_titles: List[str] = field(default_factory=list)
     is_unmatched: bool = False
+    is_manual: bool = False
+    is_modified: bool = False
+    custom_description: Optional[str] = None
 
     @property
     def total_span_seconds(self) -> float:

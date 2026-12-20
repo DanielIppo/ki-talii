@@ -4,6 +4,7 @@ import sys
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
+import re
 import yaml
 import calendar
 import threading
@@ -27,7 +28,7 @@ from settings_manager import (
     export_kimai_projects_to_file
 )
 
-APP_VERSION = "1.3"
+APP_VERSION = "1.3.2"
 
 
 def get_resource_path(relative_path: str) -> str:
@@ -439,6 +440,409 @@ class SettingsDialog(ctk.CTkToplevel):
         self.destroy()
 
 
+class TimesheetBlockDialog(ctk.CTkToplevel):
+    def __init__(
+        self,
+        parent: "ModernAwToKimaiApp",
+        target_date: date,
+        on_save,
+        block: Optional[TimesheetBlock] = None,
+        existing_blocks: Optional[List[TimesheetBlock]] = None
+    ):
+        super().__init__(parent)
+        self.parent_app = parent
+        self.target_date = target_date
+        self.on_save = on_save
+        self.block = block
+        self.existing_blocks = existing_blocks or []
+        self._updating_times = False
+
+        self.is_edit = block is not None
+        self.title("Modifica intervallo" if self.is_edit else "Nuovo intervallo")
+        self.geometry("540x520")
+        self.resizable(False, False)
+        self.transient(parent)
+        self.grab_set()
+
+        self.project_options: Dict[str, int] = {}
+        self.activity_options: Dict[str, int] = {}
+
+        self._build_project_options()
+        self._build_ui()
+        self._populate_initial_values()
+        self._update_overlap_and_validation()
+
+        self.update_idletasks()
+        px = parent.winfo_rootx() + (parent.winfo_width() - self.winfo_width()) // 2
+        py = parent.winfo_rooty() + (parent.winfo_height() - self.winfo_height()) // 2
+        self.geometry(f"+{max(0, px)}+{max(0, py)}")
+
+    def _build_project_options(self):
+        items = []
+        for pid, info in self.parent_app.projects_cache.items():
+            cust = (info.get("customer") or "").strip()
+            name = (info.get("name") or f"Progetto #{pid}").strip()
+            label = f"{cust} — {name}" if cust else name
+            items.append((label.lower(), f"{label} [#{pid}]", pid))
+
+        if not items:
+            seen_pids = set()
+            for r in self.parent_app.config.get("rules", []):
+                pid = r.get("project_id")
+                if pid is None or pid in seen_pids:
+                    continue
+                seen_pids.add(pid)
+                name = r.get("name", f"Progetto #{pid}")
+                items.append((name.lower(), f"{name} [#{pid}]", pid))
+
+        if self.block and self.block.project_id is not None:
+            if not any(pid == self.block.project_id for _, _, pid in items):
+                name = self.block.rule_name or f"Progetto #{self.block.project_id}"
+                items.append((name.lower(), f"{name} [#{self.block.project_id}]", self.block.project_id))
+
+        items.sort(key=lambda x: x[0])
+        for _, label, pid in items:
+            self.project_options[label] = pid
+
+    def _get_activity_options_for_project(self, project_id: Optional[int]) -> Dict[str, int]:
+        items = []
+        raw_acts = self.parent_app.activities_raw_cache
+        if raw_acts:
+            for a in raw_acts:
+                a_proj = a.get("project")
+                if a_proj is None or a_proj == project_id:
+                    a_id = a["id"]
+                    a_name = a.get("name", f"Attività #{a_id}")
+                    suffix = " (Progetto)" if a_proj is not None else ""
+                    items.append((a_name.lower(), f"{a_name}{suffix} [#{a_id}]", a_id))
+        else:
+            seen_aids = set()
+            for r in self.parent_app.config.get("rules", []):
+                aid = r.get("activity_id")
+                if aid is None or aid in seen_aids:
+                    continue
+                seen_aids.add(aid)
+                name = self.parent_app.activities_cache.get(aid, f"Attività #{aid}")
+                items.append((name.lower(), f"{name} [#{aid}]", aid))
+            default_aid = self.parent_app.config.get("settings", {}).get("default_activity_id")
+            if default_aid is not None and default_aid not in seen_aids:
+                name = self.parent_app.activities_cache.get(default_aid, f"Attività #{default_aid}")
+                items.append((name.lower(), f"{name} [#{default_aid}]", default_aid))
+
+        if self.block and self.block.activity_id is not None:
+            if not any(aid == self.block.activity_id for _, _, aid in items):
+                name = self.parent_app.activities_cache.get(
+                    self.block.activity_id, f"Attività #{self.block.activity_id}"
+                )
+                items.append((name.lower(), f"{name} [#{self.block.activity_id}]", self.block.activity_id))
+
+        items.sort(key=lambda x: x[0])
+        return {label: aid for _, label, aid in items}
+
+    def _build_ui(self):
+        container = ctk.CTkFrame(self, fg_color="transparent")
+        container.pack(fill="both", expand=True, padx=22, pady=18)
+
+        title_text = "Modifica intervallo" if self.is_edit else "Aggiungi nuovo intervallo"
+        ctk.CTkLabel(
+            container,
+            text=title_text,
+            font=ctk.CTkFont(size=16, weight="bold")
+        ).pack(anchor="w")
+
+        ctk.CTkLabel(
+            container,
+            text=f"Data: {self.target_date.strftime('%d/%m/%Y')}",
+            font=ctk.CTkFont(size=12),
+            text_color=("gray40", "gray65")
+        ).pack(anchor="w", pady=(2, 14))
+
+        time_row = ctk.CTkFrame(container, fg_color="transparent")
+        time_row.pack(fill="x", pady=(0, 6))
+
+        col_start = ctk.CTkFrame(time_row, fg_color="transparent")
+        col_start.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        ctk.CTkLabel(col_start, text="INIZIO (HH:MM)", font=ctk.CTkFont(size=10, weight="bold"), text_color=("gray40", "gray65")).pack(anchor="w")
+        self.var_start = tk.StringVar()
+        self.entry_start = ctk.CTkEntry(col_start, textvariable=self.var_start, height=34, justify="center", font=ctk.CTkFont(size=13, weight="bold"))
+        self.entry_start.pack(fill="x", pady=(3, 0))
+
+        col_end = ctk.CTkFrame(time_row, fg_color="transparent")
+        col_end.pack(side="left", fill="x", expand=True, padx=4)
+        ctk.CTkLabel(col_end, text="FINE (HH:MM)", font=ctk.CTkFont(size=10, weight="bold"), text_color=("gray40", "gray65")).pack(anchor="w")
+        self.var_end = tk.StringVar()
+        self.entry_end = ctk.CTkEntry(col_end, textvariable=self.var_end, height=34, justify="center", font=ctk.CTkFont(size=13, weight="bold"))
+        self.entry_end.pack(fill="x", pady=(3, 0))
+
+        col_dur = ctk.CTkFrame(time_row, fg_color="transparent")
+        col_dur.pack(side="left", fill="x", expand=True, padx=(8, 0))
+        ctk.CTkLabel(col_dur, text="DURATA (HH:MM o min)", font=ctk.CTkFont(size=10, weight="bold"), text_color=("gray40", "gray65")).pack(anchor="w")
+        self.var_duration = tk.StringVar()
+        self.entry_duration = ctk.CTkEntry(col_dur, textvariable=self.var_duration, height=34, justify="center", font=ctk.CTkFont(size=13, weight="bold"))
+        self.entry_duration.pack(fill="x", pady=(3, 0))
+
+        ctk.CTkLabel(
+            container,
+            text="Modificando Inizio o Fine si aggiorna la Durata; modificando la Durata (es. 01:30, 90, 1h30m) si aggiorna la Fine.",
+            font=ctk.CTkFont(size=10),
+            text_color=("gray45", "gray60"),
+            wraplength=490,
+            justify="left"
+        ).pack(anchor="w", pady=(2, 12))
+
+        ctk.CTkLabel(container, text="PROGETTO", font=ctk.CTkFont(size=10, weight="bold"), text_color=("gray40", "gray65")).pack(anchor="w")
+        proj_labels = list(self.project_options.keys()) if self.project_options else ["Nessun progetto disponibile"]
+        self.var_project = tk.StringVar(value=proj_labels[0])
+        self.menu_project = ctk.CTkOptionMenu(
+            container,
+            variable=self.var_project,
+            values=proj_labels,
+            height=34,
+            dynamic_resizing=False,
+            command=self._on_project_changed
+        )
+        self.menu_project.pack(fill="x", pady=(3, 12))
+
+        ctk.CTkLabel(container, text="ATTIVITÀ", font=ctk.CTkFont(size=10, weight="bold"), text_color=("gray40", "gray65")).pack(anchor="w")
+        self.var_activity = tk.StringVar()
+        self.menu_activity = ctk.CTkOptionMenu(
+            container,
+            variable=self.var_activity,
+            values=["Nessuna attività"],
+            height=34,
+            dynamic_resizing=False
+        )
+        self.menu_activity.pack(fill="x", pady=(3, 12))
+
+        ctk.CTkLabel(container, text="DESCRIZIONE (OPZIONALE)", font=ctk.CTkFont(size=10, weight="bold"), text_color=("gray40", "gray65")).pack(anchor="w")
+        self.entry_desc = ctk.CTkEntry(container, height=34, placeholder_text="Es. Call cliente, analisi, sviluppo feature...")
+        self.entry_desc.pack(fill="x", pady=(3, 10))
+
+        self.lbl_feedback = ctk.CTkLabel(
+            container,
+            text="",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            text_color=("#dc2626", "#f87171"),
+            wraplength=490,
+            justify="left"
+        )
+        self.lbl_feedback.pack(anchor="w", pady=(2, 8))
+
+        btn_row = ctk.CTkFrame(container, fg_color="transparent")
+        btn_row.pack(fill="x", side="bottom", pady=(6, 0))
+
+        btn_cancel = ctk.CTkButton(
+            btn_row,
+            text="Annulla",
+            width=110,
+            height=36,
+            fg_color=("gray80", "gray30"),
+            text_color=("gray10", "gray90"),
+            hover_color=("gray70", "gray40"),
+            command=self.destroy
+        )
+        btn_cancel.pack(side="right", padx=(8, 0))
+
+        self.btn_save = ctk.CTkButton(
+            btn_row,
+            text="Salva modifiche" if self.is_edit else "Aggiungi intervallo",
+            width=160,
+            height=36,
+            fg_color="#107c41",
+            hover_color="#0e6b38",
+            font=ctk.CTkFont(size=13, weight="bold"),
+            command=self._on_save
+        )
+        self.btn_save.pack(side="right")
+
+        self.var_start.trace_add("write", lambda *_: self._on_start_or_end_changed())
+        self.var_end.trace_add("write", lambda *_: self._on_start_or_end_changed())
+        self.var_duration.trace_add("write", lambda *_: self._on_duration_changed())
+
+    def _populate_initial_values(self):
+        self._updating_times = True
+        try:
+            if self.block:
+                self.var_start.set(self.block.start.strftime("%H:%M"))
+                self.var_end.set(self.block.end.strftime("%H:%M"))
+                total_mins = max(0, int(round(self.block.total_span_seconds / 60)))
+                self.var_duration.set(f"{total_mins // 60:02d}:{total_mins % 60:02d}")
+
+                for label, pid in self.project_options.items():
+                    if pid == self.block.project_id:
+                        self.var_project.set(label)
+                        break
+
+                self._reload_activities_menu(preferred_activity_id=self.block.activity_id)
+
+                if self.block.custom_description is not None:
+                    self.entry_desc.insert(0, self.block.custom_description)
+                elif self.block.sample_titles:
+                    self.entry_desc.insert(0, "Finestre: " + "; ".join(self.block.sample_titles[:3]))
+            else:
+                now_local = datetime.now()
+                if self.target_date == date.today():
+                    default_end = now_local.replace(second=0, microsecond=0)
+                    default_start = default_end - timedelta(minutes=30)
+                    if default_start.date() != self.target_date:
+                        default_start = datetime.combine(self.target_date, time(9, 0))
+                        default_end = datetime.combine(self.target_date, time(9, 30))
+                else:
+                    default_start = datetime.combine(self.target_date, time(9, 0))
+                    default_end = datetime.combine(self.target_date, time(10, 0))
+
+                self.var_start.set(default_start.strftime("%H:%M"))
+                self.var_end.set(default_end.strftime("%H:%M"))
+                diff_mins = max(1, int(round((default_end - default_start).total_seconds() / 60)))
+                self.var_duration.set(f"{diff_mins // 60:02d}:{diff_mins % 60:02d}")
+
+                selected_pid = self.project_options.get(self.var_project.get())
+                default_aid = self.parent_app.config.get("settings", {}).get("default_activity_id")
+                self._reload_activities_menu(preferred_activity_id=default_aid if selected_pid is not None else None)
+        finally:
+            self._updating_times = False
+
+    def _on_project_changed(self, _value: str):
+        current_aid = self.activity_options.get(self.var_activity.get())
+        self._reload_activities_menu(preferred_activity_id=current_aid)
+        self._update_overlap_and_validation()
+
+    def _reload_activities_menu(self, preferred_activity_id: Optional[int] = None):
+        pid = self.project_options.get(self.var_project.get())
+        self.activity_options = self._get_activity_options_for_project(pid)
+        labels = list(self.activity_options.keys()) if self.activity_options else ["Nessuna attività disponibile"]
+        self.menu_activity.configure(values=labels)
+
+        selected_label = labels[0]
+        if preferred_activity_id is not None:
+            for lbl, aid in self.activity_options.items():
+                if aid == preferred_activity_id:
+                    selected_label = lbl
+                    break
+        self.var_activity.set(selected_label)
+
+    @staticmethod
+    def _parse_hhmm(raw: str) -> Optional[time]:
+        text = raw.strip()
+        match = re.fullmatch(r"([01]?\d|2[0-3]):([0-5]\d)", text)
+        if not match:
+            return None
+        return time(int(match.group(1)), int(match.group(2)))
+
+    @staticmethod
+    def _parse_duration_minutes(raw: str) -> Optional[int]:
+        text = raw.strip().lower()
+        if not text:
+            return None
+        m_colon = re.fullmatch(r"(\d{1,2}):([0-5]\d)", text)
+        if m_colon:
+            return int(m_colon.group(1)) * 60 + int(m_colon.group(2))
+        m_hm = re.fullmatch(r"(\d+)\s*h(?:\s*(\d{1,2})\s*m?)?", text)
+        if m_hm:
+            return int(m_hm.group(1)) * 60 + int(m_hm.group(2) or 0)
+        m_min = re.fullmatch(r"(\d+)\s*m?", text)
+        if m_min:
+            return int(m_min.group(1))
+        return None
+
+    def _on_start_or_end_changed(self):
+        if self._updating_times:
+            return
+        t_start = self._parse_hhmm(self.var_start.get())
+        t_end = self._parse_hhmm(self.var_end.get())
+        if t_start and t_end:
+            dt_start = datetime.combine(self.target_date, t_start)
+            dt_end = datetime.combine(self.target_date, t_end)
+            diff_mins = int(round((dt_end - dt_start).total_seconds() / 60))
+            if diff_mins > 0:
+                self._updating_times = True
+                try:
+                    self.var_duration.set(f"{diff_mins // 60:02d}:{diff_mins % 60:02d}")
+                finally:
+                    self._updating_times = False
+        self._update_overlap_and_validation()
+
+    def _on_duration_changed(self):
+        if self._updating_times:
+            return
+        t_start = self._parse_hhmm(self.var_start.get())
+        dur_mins = self._parse_duration_minutes(self.var_duration.get())
+        if t_start and dur_mins is not None and dur_mins > 0:
+            dt_start = datetime.combine(self.target_date, t_start)
+            dt_end = dt_start + timedelta(minutes=dur_mins)
+            if dt_end.date() == self.target_date:
+                self._updating_times = True
+                try:
+                    self.var_end.set(dt_end.strftime("%H:%M"))
+                finally:
+                    self._updating_times = False
+            else:
+                self.lbl_feedback.configure(
+                    text="La durata supera la mezzanotte (23:59) della data selezionata.",
+                    text_color=("#dc2626", "#f87171")
+                )
+                self.btn_save.configure(state="disabled")
+                return
+        self._update_overlap_and_validation()
+
+    def _validate(self) -> tuple[bool, Optional[str], Optional[datetime], Optional[datetime]]:
+        t_start = self._parse_hhmm(self.var_start.get())
+        t_end = self._parse_hhmm(self.var_end.get())
+        if not t_start or not t_end:
+            return False, "Inserisci orari validi nel formato HH:MM (es. 09:30).", None, None
+
+        dt_start = datetime.combine(self.target_date, t_start).astimezone()
+        dt_end = datetime.combine(self.target_date, t_end).astimezone()
+        if dt_end <= dt_start:
+            return False, "L'orario di fine deve essere successivo a quello di inizio.", None, None
+
+        if self.project_options.get(self.var_project.get()) is None:
+            return False, "Nessun progetto disponibile. Verifica la connessione a Kimai o le regole.", None, None
+
+        if self.activity_options.get(self.var_activity.get()) is None:
+            return False, "Seleziona un'attività valida.", None, None
+
+        return True, None, dt_start, dt_end
+
+    def _update_overlap_and_validation(self):
+        ok, err, dt_start, dt_end = self._validate()
+        if not ok:
+            self.lbl_feedback.configure(text=err, text_color=("#dc2626", "#f87171"))
+            self.btn_save.configure(state="disabled")
+            return
+
+        overlaps = []
+        for other in self.existing_blocks:
+            if other is self.block:
+                continue
+            if dt_start < other.end and dt_end > other.start:
+                overlaps.append(f"{other.start.strftime('%H:%M')}-{other.end.strftime('%H:%M')}")
+
+        if overlaps:
+            self.lbl_feedback.configure(
+                text=f"Attenzione: si sovrappone a {', '.join(overlaps[:3])}.",
+                text_color=("#d97706", "#fbbf24")
+            )
+        else:
+            self.lbl_feedback.configure(text="")
+        self.btn_save.configure(state="normal")
+
+    def _on_save(self):
+        ok, err, dt_start, dt_end = self._validate()
+        if not ok:
+            self.lbl_feedback.configure(text=err, text_color=("#dc2626", "#f87171"))
+            return
+
+        project_id = self.project_options[self.var_project.get()]
+        activity_id = self.activity_options[self.var_activity.get()]
+        proj_info = self.parent_app.projects_cache.get(project_id, {})
+        rule_name = proj_info.get("name") or self.var_project.get().rsplit(" [#", 1)[0]
+        description = self.entry_desc.get().strip()
+
+        self.on_save(dt_start, dt_end, project_id, activity_id, rule_name, description)
+        self.destroy()
+
+
 class ModernAwToKimaiApp(ctk.CTk):
     def __init__(self):
         super().__init__()
@@ -479,6 +883,7 @@ class ModernAwToKimaiApp(ctk.CTk):
         self.kimai_client: Optional[KimaiClient] = None
         self.projects_cache: Dict[int, Dict[str, str]] = {}
         self.activities_cache: Dict[int, str] = {}
+        self.activities_raw_cache: List[Dict[str, Any]] = []
         self._init_kimai_client()
 
         # Stato
@@ -486,6 +891,7 @@ class ModernAwToKimaiApp(ctk.CTk):
         self.matched_blocks: List[TimesheetBlock] = []
         self.unmatched_blocks: List[TimesheetBlock] = []
         self.is_loading = False
+        self.has_manual_changes = False
         self.msg_queue = queue.Queue()
 
         self._build_ui()
@@ -666,7 +1072,7 @@ class ModernAwToKimaiApp(ctk.CTk):
             width=85,
             height=32,
             fg_color=("#1f6aa5", "#1f6aa5"),
-            command=self.load_day_data
+            command=self._on_refresh_clicked
         )
         self.btn_refresh.pack(side="left", padx=2)
 
@@ -781,14 +1187,37 @@ class ModernAwToKimaiApp(ctk.CTk):
             self.aw_banner.pack_forget()
 
     def _build_matched_tab(self):
+        toolbar = ctk.CTkFrame(self.tab_kimai, height=34, fg_color="transparent")
+        toolbar.pack(fill="x", padx=8, pady=(2, 6))
+
+        self.btn_add_block = ctk.CTkButton(
+            toolbar,
+            text="+ Nuovo intervallo",
+            width=140,
+            height=28,
+            fg_color="#107c41",
+            hover_color="#0e6b38",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._open_new_block_dialog
+        )
+        self.btn_add_block.pack(side="left", padx=(2, 12))
+
+        ctk.CTkLabel(
+            toolbar,
+            text="Usa ✎ per modificare o 🗑 per eliminare un intervallo.",
+            font=ctk.CTkFont(size=11, slant="italic"),
+            text_color=("gray45", "gray60")
+        ).pack(side="left", padx=4)
+
         hdr = ctk.CTkFrame(self.tab_kimai, height=30, fg_color="transparent")
         hdr.pack(fill="x", padx=10, pady=(2, 6))
 
+        ctk.CTkLabel(hdr, text="AZIONI", width=80, anchor="w", font=ctk.CTkFont(size=11, weight="bold"), text_color=("gray40", "gray60")).pack(side="left")
         ctk.CTkLabel(hdr, text="ORARIO", width=125, anchor="w", font=ctk.CTkFont(size=11, weight="bold"), text_color=("gray40", "gray60")).pack(side="left")
         ctk.CTkLabel(hdr, text="DURATA", width=85, anchor="w", font=ctk.CTkFont(size=11, weight="bold"), text_color=("gray40", "gray60")).pack(side="left")
-        ctk.CTkLabel(hdr, text="CLIENTE", width=170, anchor="w", font=ctk.CTkFont(size=11, weight="bold"), text_color=("gray40", "gray60")).pack(side="left")
-        ctk.CTkLabel(hdr, text="PROGETTO", width=220, anchor="w", font=ctk.CTkFont(size=11, weight="bold"), text_color=("gray40", "gray60")).pack(side="left")
-        ctk.CTkLabel(hdr, text="ATTIVITÀ", width=110, anchor="w", font=ctk.CTkFont(size=11, weight="bold"), text_color=("gray40", "gray60")).pack(side="left")
+        ctk.CTkLabel(hdr, text="CLIENTE", width=160, anchor="w", font=ctk.CTkFont(size=11, weight="bold"), text_color=("gray40", "gray60")).pack(side="left")
+        ctk.CTkLabel(hdr, text="PROGETTO", width=200, anchor="w", font=ctk.CTkFont(size=11, weight="bold"), text_color=("gray40", "gray60")).pack(side="left")
+        ctk.CTkLabel(hdr, text="ATTIVITÀ", width=105, anchor="w", font=ctk.CTkFont(size=11, weight="bold"), text_color=("gray40", "gray60")).pack(side="left")
         ctk.CTkLabel(hdr, text="FINESTRE CAMPIONATE", anchor="w", font=ctk.CTkFont(size=11, weight="bold"), text_color=("gray40", "gray60")).pack(side="left", fill="x", expand=True)
 
         self.scroll_matched = ctk.CTkScrollableFrame(self.tab_kimai, corner_radius=8)
@@ -854,6 +1283,7 @@ class ModernAwToKimaiApp(ctk.CTk):
                             "customer": customers.get(p.get("customer"), "")
                         } for p in projects
                     }
+                    self.activities_raw_cache = activities
                     self.activities_cache = {a["id"]: a["name"] for a in activities}
                     kimai_ok = True
                 except Exception as e:
@@ -874,17 +1304,39 @@ class ModernAwToKimaiApp(ctk.CTk):
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _confirm_discard_manual_changes(self) -> bool:
+        if not self.has_manual_changes:
+            return True
+        return messagebox.askyesno(
+            "Modifiche manuali non inviate",
+            "Hai creato, modificato o eliminato intervalli per questa data.\n\n"
+            "Continuando perderai le modifiche manuali non ancora inviate a Kimai.\n"
+            "Vuoi continuare?",
+            icon="warning"
+        )
+
+    def _on_refresh_clicked(self):
+        if not self._confirm_discard_manual_changes():
+            return
+        self.load_day_data()
+
     def _on_prev_day(self):
+        if not self._confirm_discard_manual_changes():
+            return
         self.current_date -= timedelta(days=1)
         self.var_date.set(self.current_date.strftime("%Y-%m-%d"))
         self.load_day_data()
 
     def _on_next_day(self):
+        if not self._confirm_discard_manual_changes():
+            return
         self.current_date += timedelta(days=1)
         self.var_date.set(self.current_date.strftime("%Y-%m-%d"))
         self.load_day_data()
 
     def _on_today(self):
+        if not self._confirm_discard_manual_changes():
+            return
         self.current_date = date.today()
         self.var_date.set(self.current_date.strftime("%Y-%m-%d"))
         self.load_day_data()
@@ -892,18 +1344,102 @@ class ModernAwToKimaiApp(ctk.CTk):
     def _on_date_entered(self):
         text = self.var_date.get().strip()
         try:
-            self.current_date = datetime.strptime(text, "%Y-%m-%d").date()
-            self.load_day_data()
+            new_date = datetime.strptime(text, "%Y-%m-%d").date()
         except ValueError:
             messagebox.showerror("Errore Data", "Usa il formato YYYY-MM-DD (es. 2026-11-04).")
+            return
+        if not self._confirm_discard_manual_changes():
+            self.var_date.set(self.current_date.strftime("%Y-%m-%d"))
+            return
+        self.current_date = new_date
+        self.load_day_data()
 
     def _open_calendar(self):
         ModernCalendarDialog(self, self.current_date, self._on_date_from_calendar)
 
     def _on_date_from_calendar(self, d: date):
+        if not self._confirm_discard_manual_changes():
+            return
         self.current_date = d
         self.var_date.set(self.current_date.strftime("%Y-%m-%d"))
         self.load_day_data()
+
+    def _open_new_block_dialog(self):
+        def on_save(dt_start: datetime, dt_end: datetime, project_id: int, activity_id: int, rule_name: str, description: str):
+            duration = (dt_end - dt_start).total_seconds()
+            new_block = TimesheetBlock(
+                project_id=project_id,
+                activity_id=activity_id,
+                rule_name=rule_name,
+                start=dt_start,
+                end=dt_end,
+                active_duration=duration,
+                apps=set(),
+                sample_titles=[],
+                is_unmatched=False,
+                is_manual=True,
+                is_modified=False,
+                custom_description=description
+            )
+            self.matched_blocks.append(new_block)
+            self.matched_blocks.sort(key=lambda b: (b.start, b.end))
+            self.has_manual_changes = True
+            self._render_blocks(self.matched_blocks, self.unmatched_blocks, reset_manual=False)
+
+        TimesheetBlockDialog(
+            self,
+            self.current_date,
+            on_save=on_save,
+            block=None,
+            existing_blocks=self.matched_blocks
+        )
+
+    def _open_edit_block_dialog(self, idx: int):
+        if idx < 0 or idx >= len(self.matched_blocks):
+            return
+        target_block = self.matched_blocks[idx]
+
+        def on_save(dt_start: datetime, dt_end: datetime, project_id: int, activity_id: int, rule_name: str, description: str):
+            target_block.start = dt_start
+            target_block.end = dt_end
+            target_block.project_id = project_id
+            target_block.activity_id = activity_id
+            target_block.rule_name = rule_name
+            target_block.custom_description = description
+            if target_block.is_manual:
+                target_block.active_duration = target_block.total_span_seconds
+            else:
+                target_block.is_modified = True
+            self.matched_blocks.sort(key=lambda b: (b.start, b.end))
+            self.has_manual_changes = True
+            self._render_blocks(self.matched_blocks, self.unmatched_blocks, reset_manual=False)
+
+        TimesheetBlockDialog(
+            self,
+            self.current_date,
+            on_save=on_save,
+            block=target_block,
+            existing_blocks=self.matched_blocks
+        )
+
+    def _delete_block(self, idx: int):
+        if idx < 0 or idx >= len(self.matched_blocks):
+            return
+        b = self.matched_blocks[idx]
+        proj_info = self.projects_cache.get(b.project_id, {})
+        proj_name = proj_info.get("name") or b.rule_name
+        confirm = messagebox.askyesno(
+            "Elimina intervallo",
+            f"Rimuovere questo intervallo dalla lista da inviare a Kimai?\n\n"
+            f"• Orario: {b.start.strftime('%H:%M')} - {b.end.strftime('%H:%M')}\n"
+            f"• Progetto: {proj_name}",
+            icon="question"
+        )
+        if not confirm:
+            return
+        self.matched_blocks.pop(idx)
+        self.has_manual_changes = True
+        self._render_blocks(self.matched_blocks, self.unmatched_blocks, reset_manual=False)
 
     def _set_status(self, msg: str):
         self.msg_queue.put(("status", msg))
@@ -962,9 +1498,16 @@ class ModernAwToKimaiApp(ctk.CTk):
         self._set_status(f"Errore: {err_msg}")
         messagebox.showerror("Errore", err_msg)
 
-    def _render_blocks(self, matched: List[TimesheetBlock], unmatched: List[TimesheetBlock]):
+    def _render_blocks(
+        self,
+        matched: List[TimesheetBlock],
+        unmatched: List[TimesheetBlock],
+        reset_manual: bool = True
+    ):
         self.matched_blocks = matched
         self.unmatched_blocks = unmatched
+        if reset_manual:
+            self.has_manual_changes = False
 
         for w in self.scroll_matched.winfo_children():
             w.destroy()
@@ -977,13 +1520,13 @@ class ModernAwToKimaiApp(ctk.CTk):
         if not matched:
             no_data = ctk.CTkLabel(
                 self.scroll_matched,
-                text="Nessun intervallo registrato per questa data.",
+                text="Nessun intervallo registrato per questa data. Usa \"+ Nuovo intervallo\" per aggiungerne uno.",
                 font=ctk.CTkFont(size=13, slant="italic"),
                 text_color=("gray50", "gray60")
             )
             no_data.pack(pady=40)
         else:
-            for b in matched:
+            for idx, b in enumerate(matched):
                 total_kimai_secs += b.total_span_seconds
                 proj_info = self.projects_cache.get(b.project_id, {})
                 proj_name = proj_info.get("name") or b.rule_name
@@ -992,23 +1535,60 @@ class ModernAwToKimaiApp(ctk.CTk):
 
                 time_span = f"{b.start.strftime('%H:%M')} - {b.end.strftime('%H:%M')}"
                 dur_str = format_duration(b.total_span_seconds)
-                active_str = f"[Attivo: {format_duration(b.active_duration)}]"
-                raw_details = " | ".join(b.sample_titles[:3]) if b.sample_titles else ", ".join(list(b.apps)[:2])
-                details = f"{active_str} {raw_details}" if raw_details else active_str
+                if b.is_manual:
+                    prefix = "[Manuale]"
+                    raw_details = b.custom_description or ""
+                elif b.is_modified:
+                    prefix = f"[Modificato | Attivo: {format_duration(b.active_duration)}]"
+                    if b.custom_description is not None:
+                        raw_details = b.custom_description
+                    else:
+                        raw_details = " | ".join(b.sample_titles[:3]) if b.sample_titles else ", ".join(list(b.apps)[:2])
+                else:
+                    prefix = f"[Attivo: {format_duration(b.active_duration)}]"
+                    raw_details = " | ".join(b.sample_titles[:3]) if b.sample_titles else ", ".join(list(b.apps)[:2])
+                details = f"{prefix} {raw_details}".strip()
+
+                badge_fg = ("#ede9fe", "#4c1d95") if b.is_manual else (("#fef3c7", "#78350f") if b.is_modified else ("#dbeafe", "#1e3a8a"))
+                badge_text = ("#5b21b6", "#ddd6fe") if b.is_manual else (("#92400e", "#fde68a") if b.is_modified else ("#1e40af", "#93c5fd"))
 
                 row = ctk.CTkFrame(self.scroll_matched, corner_radius=8, fg_color=("gray92", "#23272d"), height=46)
                 row.pack(fill="x", pady=3, padx=2)
+
+                btn_edit = ctk.CTkButton(
+                    row,
+                    text="✎",
+                    width=32,
+                    height=28,
+                    fg_color=("gray80", "#323842"),
+                    hover_color=("gray70", "#4b5563"),
+                    text_color=("gray10", "gray90"),
+                    command=lambda i=idx: self._open_edit_block_dialog(i)
+                )
+                btn_edit.pack(side="left", padx=(8, 4), pady=6)
+
+                btn_delete = ctk.CTkButton(
+                    row,
+                    text="🗑",
+                    width=32,
+                    height=28,
+                    fg_color=("#fee2e2", "#450a0a"),
+                    hover_color=("#fecaca", "#7f1d1d"),
+                    text_color=("#dc2626", "#fca5a5"),
+                    command=lambda i=idx: self._delete_block(i)
+                )
+                btn_delete.pack(side="left", padx=(0, 10), pady=6)
 
                 time_badge = ctk.CTkLabel(
                     row,
                     text=time_span,
                     width=115,
                     font=ctk.CTkFont(size=12, weight="bold"),
-                    fg_color=("#dbeafe", "#1e3a8a"),
-                    text_color=("#1e40af", "#93c5fd"),
+                    fg_color=badge_fg,
+                    text_color=badge_text,
                     corner_radius=6
                 )
-                time_badge.pack(side="left", padx=(8, 10), pady=6)
+                time_badge.pack(side="left", padx=(0, 10), pady=6)
 
                 dur_lbl = ctk.CTkLabel(
                     row,
@@ -1023,7 +1603,7 @@ class ModernAwToKimaiApp(ctk.CTk):
                 cust_lbl = ctk.CTkLabel(
                     row,
                     text=cust_name,
-                    width=160,
+                    width=150,
                     anchor="w",
                     font=ctk.CTkFont(size=12, weight="bold")
                 )
@@ -1032,7 +1612,7 @@ class ModernAwToKimaiApp(ctk.CTk):
                 proj_lbl = ctk.CTkLabel(
                     row,
                     text=proj_name,
-                    width=210,
+                    width=190,
                     anchor="w",
                     font=ctk.CTkFont(size=12)
                 )
@@ -1041,7 +1621,7 @@ class ModernAwToKimaiApp(ctk.CTk):
                 act_lbl = ctk.CTkLabel(
                     row,
                     text=act_name,
-                    width=100,
+                    width=95,
                     font=ctk.CTkFont(size=11, weight="bold"),
                     fg_color=("gray82", "#323842"),
                     text_color=("gray20", "gray85"),
@@ -1052,6 +1632,7 @@ class ModernAwToKimaiApp(ctk.CTk):
                 det_lbl = ctk.CTkLabel(
                     row,
                     text=details,
+                    width=0,
                     anchor="w",
                     font=ctk.CTkFont(size=11),
                     text_color=("gray40", "gray55")
@@ -1172,9 +1753,12 @@ class ModernAwToKimaiApp(ctk.CTk):
                         skipped += 1
                         continue
 
-                    desc = ""
-                    if b.sample_titles:
+                    if b.custom_description is not None:
+                        desc = b.custom_description
+                    elif b.sample_titles:
                         desc = "Finestre: " + "; ".join(b.sample_titles[:3])
+                    else:
+                        desc = ""
 
                     self.kimai_client.create_timesheet(
                         begin=b.start,
